@@ -414,6 +414,105 @@ impl PyBattle {
         }
         out
     }
+
+    /// Export full internal battle state as a Python dict (for exact external engine benchmarking, e.g. Foul Play).
+    fn snapshot(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let d = PyDict::new(py);
+        d.set_item("gen", self.inner.gen)?;
+        d.set_item("turn", self.inner.turn)?;
+        let weather_str = match self.inner.weather {
+            1 => "sunnyday",
+            2 => "raindance",
+            3 => "sandstorm",
+            4 => "hail",
+            _ => "none",
+        };
+        d.set_item("weather", weather_str)?;
+        d.set_item("weather_turns", self.inner.weather_turns)?;
+        let terrain_str = match self.inner.terrain {
+            1 => "electricterrain",
+            2 => "grassyterrain",
+            3 => "mistyterrain",
+            4 => "psychicterrain",
+            _ => "none",
+        };
+        d.set_item("terrain", terrain_str)?;
+        d.set_item("terrain_turns", self.inner.terrain_turns)?;
+        d.set_item("trick_room_turns", self.inner.trick_room_turns)?;
+        d.set_item("winner", self.inner.winner)?;
+        d.set_item("need_switch", [self.inner.need_switch[0], self.inner.need_switch[1]])?;
+
+        let sides_list = PyList::empty(py);
+        for s_idx in 0..2 {
+            let s = &self.inner.sides[s_idx];
+            let sd = PyDict::new(py);
+            sd.set_item("active", s.active)?;
+            sd.set_item("stealth_rock", s.stealth_rock)?;
+            sd.set_item("spikes", s.spikes)?;
+            sd.set_item("toxic_spikes", s.toxic_spikes)?;
+            sd.set_item("sticky_web", s.sticky_web)?;
+            sd.set_item("reflect_turns", s.reflect_turns)?;
+            sd.set_item("light_screen_turns", s.light_screen_turns)?;
+            sd.set_item("aurora_veil_turns", s.aurora_veil_turns)?;
+            sd.set_item("tailwind_turns", s.tailwind_turns)?;
+            sd.set_item("wish_turns", s.wish_turns)?;
+            sd.set_item("wish_hp", s.wish_hp)?;
+
+            let team_list = PyList::empty(py);
+            for m in &s.team {
+                let md = PyDict::new(py);
+                let sp_name = self.dex.species.get(m.species_id as usize).map(|x| x.name.as_str()).unwrap_or("");
+                let sp_key = self.dex.species.get(m.species_id as usize).map(|x| x.key.as_str()).unwrap_or("");
+                let ab_key = self.dex.ability_key(m.ability_id);
+                let it_key = self.dex.item_key(m.item_id);
+                let t0 = if m.types[0] != 255 { self.dex.type_key(m.types[0]) } else { "typeless" };
+                let t1 = if m.types[1] != 255 { self.dex.type_key(m.types[1]) } else { "typeless" };
+                let st_str = match m.status {
+                    1 => "burn",
+                    2 => "paralyze",
+                    3 => "poison",
+                    4 => "toxic",
+                    5 => "sleep",
+                    6 => "freeze",
+                    _ => "none",
+                };
+                md.set_item("species", sp_name)?;
+                md.set_item("id", sp_key)?;
+                md.set_item("level", m.level)?;
+                md.set_item("types", (t0, t1))?;
+                md.set_item("cur_hp", m.cur_hp)?;
+                md.set_item("max_hp", m.stats[HP])?;
+                md.set_item("stats", m.stats)?;
+                md.set_item("boosts", m.boosts)?;
+                md.set_item("ability", ab_key)?;
+                md.set_item("item", it_key)?;
+                md.set_item("status", st_str)?;
+                md.set_item("status_turns", m.status_turns)?;
+                md.set_item("sub_hp", m.sub_hp)?;
+                md.set_item("leech_seed", m.leech_seed)?;
+                md.set_item("taunt_turns", m.taunt_turns)?;
+                md.set_item("encore_turns", m.encore_turns)?;
+                md.set_item("confused_turns", m.confused_turns)?;
+                md.set_item("choice_lock", m.choice_lock)?;
+                let mvs = PyList::empty(py);
+                for mi in 0..4 {
+                    let mid = m.moves[mi] as usize;
+                    if mid > 0 && mid < self.dex.moves.len() {
+                        let mvd = PyDict::new(py);
+                        mvd.set_item("id", self.dex.moves[mid].key.as_str())?;
+                        mvd.set_item("pp", m.pp[mi])?;
+                        mvs.append(mvd)?;
+                    }
+                }
+                md.set_item("moves", mvs)?;
+                team_list.append(md)?;
+            }
+            sd.set_item("team", team_list)?;
+            sides_list.append(sd)?;
+        }
+        d.set_item("sides", sides_list)?;
+        Ok(d.unbind())
+    }
 }
 
 #[inline]

@@ -817,8 +817,12 @@ def train_ppo(
                 flush=True,
             )
 
-            if wr > best_val_wr:
-                best_val_wr = wr
+            best_metric = score if search_wr is not None else wr
+            best_prev = float(st_best_score) if "st_best_score" in locals() else best_val_wr
+            if best_metric > best_prev:
+                st_best_score = best_metric
+                if wr > best_val_wr:
+                    best_val_wr = wr
                 hof_pool.append(copy.deepcopy(raw_model).eval())
                 if len(hof_pool) > 4:
                     hof_pool.pop(0)
@@ -835,6 +839,7 @@ def train_ppo(
                         "best_val_wr": round(best_val_wr, 4),
                         "search_wr": round(search_wr, 4) if search_wr is not None else None,
                         "vs_v1": round(vs_v1, 4) if vs_v1 is not None else None,
+                        "best_score": round(best_metric, 4),
                     },
                 )
 
