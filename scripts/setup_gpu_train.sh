@@ -13,7 +13,9 @@ if ! command -v cargo >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
   source "$HOME/.cargo/env"
 fi
-maturin develop --release --manifest-path engine/Cargo.toml
+rm -rf engine/target/wheels
+maturin build --release --manifest-path engine/Cargo.toml --interpreter "$(which python3)" --out engine/target/wheels
+pip install --force-reinstall --no-deps engine/target/wheels/lc_sim-*.whl
 
 echo "=== 2. Scraping deeper Showdown LC replay pools ==="
 python scripts/scrape_lc_teams.py --pages 5 --max-replays 120 --synth-teams 300
