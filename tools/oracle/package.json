@@ -1,0 +1,16 @@
+{
+  "name": "oracle",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "type": "commonjs",
+  "dependencies": {
+    "@pkmn/dex": "^0.11.3",
+    "@pkmn/sim": "^0.11.3",
+    "@smogon/calc": "^0.12.0"
+  }
+}

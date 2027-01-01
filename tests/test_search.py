@@ -1,0 +1,74 @@
+"""
+Tests for simultaneous-move Regret Matching search across all 6 LC generations
+and live CPU latency check (< 500 ms).
+"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "python"))
+
+from lc_helper.protocol import BattleStateTracker
+from lc_helper.search import analyze_position, regret_matching
+
+
+def test_regret_matching_matching_pennies():
+    # Standard zero-sum matching pennies -> equilibrium is (0.5, 0.5)
+    payoff = np.array([[1.0, 0.0], [0.0, 1.0]])
+    r, c, val = regret_matching(payoff, iters=500)
+    assert abs(val - 0.5) < 0.05
+    assert abs(r[0] - 0.5) < 0.08
+    assert abs(c[0] - 0.5) < 0.08
+
+
+@pytest.mark.parametrize("fmt,my_sp,my_moves,op_sp,extra", [
+    ("gen4lc", "Gligar", ["Earthquake", "Aerial Ace", "Night Slash", "U-turn"], "Gastly", ""),
+    ("gen3lc", "Doduo", ["Drill Peck", "Return", "Steel Wing", "Quick Attack"], "Abra", ""),
+    ("gen5lc", "Mienfoo", ["High Jump Kick", "U-turn", "Fake Out", "Knock Off"], "Scraggy", ""),
+    ("gen6lc", "Pawniard", ["Knock Off", "Iron Head", "Sucker Punch", "Stealth Rock"], "Spritzee", ""),
+    ("gen7lc", "Vullaby", ["Brave Bird", "Knock Off", "Heat Wave", "U-turn"], "Mienfoo", ""),
+    ("gen8lc", "Grookey", ["Grassy Glide", "Knock Off", "U-turn", "Drain Punch"], "Mareanie", "|-fieldstart|move: Grassy Terrain"),
+])
+def test_search_all_6_lc_formats_and_latency(fmt: str, my_sp: str, my_moves: list[str], op_sp: str, extra: str):
+    gen = int(fmt[3])
+    log = [
+        f"|gen|{gen}",
+        f"|tier|[Gen {gen}] LC",
+        "|start",
+        f"|switch|p1a: {my_sp}|{my_sp}, L5|22/22",
+        f"|switch|p2a: {op_sp}|{op_sp}, L5|100/100",
+    ]
+    if extra:
+        log.append(extra)
+    log.append("|turn|1")
+    req = {
+        "active": [{"moves": [{"move": m, "pp": 16} for m in my_moves]}],
+        "side": {
+            "id": "p1",
+            "pokemon": [{
+                "details": f"{my_sp}, L5",
+                "condition": "22/22",
+                "active": True,
+                "stats": {"atk": 16, "def": 12, "spa": 11, "spd": 11, "spe": 17},
+                "moves": [m.lower().replace(" ", "") for m in my_moves],
+                "item": "oranberry" if gen <= 4 else "eviolite",
+                "ability": "",
+            }],
+        },
+    }
+    tr = BattleStateTracker(fmt, "p1")
+    tr.apply_request(req)
+    tr.sync_log(log)
+
+    res = analyze_position(tr, n_worlds=6, rollouts_per_world=2, seed=7)
+    assert res["format"] == fmt
+    assert 0.0 <= res["win_pct"] <= 100.0
+    assert len(res["actions"]) >= 4
+    assert res["damage_matrix"]["ours_vs_foe"]
+    assert res["latency_ms"] < 500.0, f"{fmt} search too slow: {res['latency_ms']} ms"

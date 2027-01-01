@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>LC Battle Helper — Gen 3–8 Little Cup</title>
+<style>
+  :root {
+    --bg: #0c0f16;
+    --card: #141925;
+    --card2: #1b2232;
+    --border: #2a344d;
+    --text: #e8edf7;
+    --muted: #93a1be;
+    --accent: #38bdf8;
+    --good: #34d399;
+    --warn: #fbbf24;
+    --bad: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.45;
+  }
+  header {
+    padding: 16px 24px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px;
+    background: linear-gradient(180deg, #111726 0%, var(--bg) 100%);
+  }
+  .brand { font-size: 20px; font-weight: 800; letter-spacing: 0.3px; }
+  .brand span { color: var(--accent); }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; }
+  .chip {
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--card2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .chip.neural { border-color: var(--good); color: var(--good); }
+  .chip.search { border-color: var(--accent); color: var(--accent); }
+  main { max-width: 1180px; margin: 0 auto; padding: 20px 24px 48px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 18px; }
+  .tab {
+    padding: 9px 16px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--card); color: var(--muted); font-weight: 600; cursor: pointer;
+  }
+  .tab.active { background: var(--accent); color: #06121f; border-color: var(--accent); }
+  .grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 16px; }
+  @media (max-width: 900px) { .grid { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 16px;
+  }
+  .card h3 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }
+  .winbar {
+    height: 16px; border-radius: 999px; background: #2d1b22; overflow: hidden; margin: 8px 0 14px;
+    border: 1px solid var(--border);
+  }
+  .winfill { height: 100%; background: linear-gradient(90deg, #0ea5e9, #34d399); transition: width 0.25s ease; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid rgba(255,255,255,0.06); }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .btn {
+    padding: 9px 14px; border-radius: 8px; border: none; font-weight: 700; cursor: pointer;
+    background: var(--accent); color: #06121f;
+  }
+  .btn.secondary { background: var(--card2); color: var(--text); border: 1px solid var(--border); }
+  input, textarea, select {
+    width: 100%; padding: 9px 11px; border-radius: 8px; border: 1px solid var(--border);
+    background: #0d121c; color: var(--text); font-family: inherit; font-size: 13px;
+  }
+  .row { display: flex; gap: 10px; align-items: center; margin-bottom: 10px; }
+  .grade { font-size: 11px; font-weight: 700; padding: 2px 7px; border-radius: 6px; }
+  .grade.Best { background: rgba(52,211,153,0.18); color: var(--good); }
+  .grade.Good { background: rgba(56,189,248,0.18); color: var(--accent); }
+  .grade.Inaccuracy { background: rgba(251,191,36,0.2); color: var(--warn); }
+  .grade.Mistake, .grade.Blunder { background: rgba(248,113,113,0.2); color: var(--bad); }
+  .muted { color: var(--muted); font-size: 12px; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">LC Battle <span>Helper</span></div>
+  <div class="chips" id="formatChips"></div>
+</header>
+<main>
+  <div class="tabs">
+    <button class="tab active" onclick="showTab('live')">Live Monitor</button>
+    <button class="tab" onclick="showTab('review')">Replay Reviewer</button>
+    <button class="btn secondary" style="margin-left:auto" onclick="runSandbox()">Demo DPP LC Position</button>
+  </div>
+
+  <section id="tab-live">
+    <div id="liveEmpty" class="card muted">
+      No active Showdown rooms streamed yet. Open a Gen 3–8 LC battle with the Chrome Extension or Tampermonkey Userscript installed, or click <b>Demo DPP LC Position</b> above.
+    </div>
+    <div id="liveContent" class="hidden">
+      <div class="grid">
+        <div class="card">
+          <h3 id="liveTitle">Active Battle</h3>
+          <div style="display:flex;justify-content:space-between;align-items:baseline;">
+            <div style="font-size:28px;font-weight:800;" id="liveWinPct">50.0%</div>
+            <div class="muted" id="liveMeta"></div>
+          </div>
+          <div class="winbar"><div class="winfill" id="liveWinFill" style="width:50%"></div></div>
+          <table>
+            <thead><tr><th>Action</th><th>Nash %</th><th>Win %</th><th>Worst</th><th>Top Reply</th></tr></thead>
+            <tbody id="liveActions"></tbody>
+          </table>
+        </div>
+        <div class="card">
+          <h3>Opponent Intel &amp; Lv. 5 Calcs</h3>
+          <div id="liveIntel" class="muted" style="margin-bottom:12px;"></div>
+          <table>
+            <thead><tr><th>Move</th><th>Damage</th><th>KO %</th></tr></thead>
+            <tbody id="liveCalcsOurs"></tbody>
+          </table>
+          <h3 style="margin-top:14px;">Incoming Threats</h3>
+          <table>
+            <thead><tr><th>Move</th><th>Damage</th><th>KO %</th></tr></thead>
+            <tbody id="liveCalcsFoe"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="tab-review" class="hidden">
+    <div class="card" style="margin-bottom:16px;">
+      <h3>Review Any Gen 3–8 LC Replay</h3>
+      <div class="row">
+        <input id="replayUrl" placeholder="https://replay.pokemonshowdown.com/gen4lc-..." />
+        <select id="perspective" style="width:110px;">
+          <option value="p1">P1</option>
+          <option value="p2">P2</option>
+        </select>
+        <button class="btn" onclick="reviewReplay()">Analyze</button>
+      </div>
+      <textarea id="rawLog" rows="4" placeholder="Or paste raw Showdown protocol log here..."></textarea>
+    </div>
+    <div id="reviewResult" class="hidden">
+      <div class="card" style="margin-bottom:16px;">
+        <h3>Win Probability Curve <span id="reviewSummary" class="muted" style="margin-left:10px;"></span></h3>
+        <svg id="winChart" viewBox="0 0 800 180" style="width:100%;height:180px;background:#0d121c;border-radius:10px;border:1px solid var(--border);"></svg>
+      </div>
+      <div class="card">
+        <h3>Turn-by-Turn Move Grades</h3>
+        <table>
+          <thead><tr><th>Turn</th><th>Played</th><th>Best</th><th>Win %</th><th>Drop</th><th>Grade</th></tr></thead>
+          <tbody id="reviewTurns"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+function showTab(id) {
+  document.getElementById('tab-live').classList.toggle('hidden', id !== 'live');
+  document.getElementById('tab-review').classList.toggle('hidden', id !== 'review');
+  document.querySelectorAll('.tab').forEach((b, i) => b.classList.toggle('active', (i === 0 && id === 'live') || (i === 1 && id === 'review')));
+}
+
+async function loadStatus() {
+  const res = await fetch('/api/status');
+  const data = await res.json();
+  const chips = document.getElementById('formatChips');
+  chips.innerHTML = data.formats.map(f => {
+    const isNN = f.engine_mode.startsWith('neural');
+    return `<span class="chip ${isNN ? 'neural' : 'search'}">${f.label} · ${isNN ? 'NN+Search' : 'Search'}</span>`;
+  }).join('');
+}
+
+function renderLive(data) {
+  if (!data || data.waiting) return;
+  document.getElementById('liveEmpty').classList.add('hidden');
+  document.getElementById('liveContent').classList.remove('hidden');
+  document.getElementById('liveTitle').textContent = `${data.label} — Turn ${data.turn} (${data.roomId})`;
+  document.getElementById('liveWinPct').textContent = `${data.win_pct.toFixed(1)}%`;
+  document.getElementById('liveWinFill').style.width = `${Math.max(2, Math.min(98, data.win_pct))}%`;
+  document.getElementById('liveMeta').textContent = `${data.engine_mode} · ${data.worlds} worlds · ${data.latency_ms} ms`;
+
+  document.getElementById('liveActions').innerHTML = data.actions.map(a => `
+    <tr>
+      <td><b>${a.label}</b></td>
+      <td>${a.nash_pct.toFixed(0)}%</td>
+      <td>${a.win_pct.toFixed(1)}%</td>
+      <td class="muted">${a.worst_case_pct.toFixed(1)}%</td>
+      <td class="muted">${a.worst_reply}</td>
+    </tr>
+  `).join('');
+
+  const intel = data.opponent_intel && data.opponent_intel.active;
+  if (intel) {
+    const items = intel.items.slice(0, 3).map(i => `${i.name} ${(i.prob * 100).toFixed(0)}%`).join(' · ');
+    const bench = (data.opponent_intel.predicted_unrevealed || []).map(b => `${b.species} ${(b.prob*100).toFixed(0)}%`).join(', ');
+    document.getElementById('liveIntel').innerHTML =
+      `<b>${intel.species}</b> · Speed: <b>${intel.effective_speed_range[0]}–${intel.effective_speed_range[1]}</b> · Proven: ${intel.proven_count}/${intel.total_hypotheses}<br/>` +
+      `Items: ${items}` + (bench ? `<br/>Likely bench: ${bench}` : '');
+  }
+
+  const dm = data.damage_matrix || {ours_vs_foe: [], foe_vs_ours: []};
+  document.getElementById('liveCalcsOurs').innerHTML = dm.ours_vs_foe.map(c =>
+    `<tr><td>${c.move}</td><td>${c.min_pct}–${c.max_pct}% (${c.min_dmg}–${c.max_dmg})</td><td>${c.ko_chance}%</td></tr>`
+  ).join('');
+  document.getElementById('liveCalcsFoe').innerHTML = dm.foe_vs_ours.map(c =>
+    `<tr><td>${c.move}${c.revealed ? '' : ' <span class="muted">(est)</span>'}</td><td>${c.min_pct}–${c.max_pct}%</td><td>${c.ko_chance}%</td></tr>`
+  ).join('');
+}
+
+async function pollRooms() {
+  try {
+    const res = await fetch('/api/rooms');
+    const data = await res.json();
+    if (data.rooms && data.rooms.length > 0) {
+      const detail = await fetch(`/api/rooms/${encodeURIComponent(data.rooms[0].roomId)}`);
+      if (detail.ok) renderLive(await detail.json());
+    }
+  } catch {}
+}
+
+async function runSandbox() {
+  const payload = {
+    roomId: 'demo-dpplc',
+    format: 'gen4lc',
+    mySide: 'p1',
+    nWorlds: 8,
+    log: [
+      '|gen|4', '|tier|[Gen 4] LC', '|start',
+      '|switch|p1a: Gligar|Gligar, L5, M|23/23',
+      '|switch|p2a: Machop|Machop, L5, M|100/100',
+      '|turn|1'
+    ],
+    request: {
+      active: [{moves: [
+        {move: 'Earthquake', pp: 16}, {move: 'Aerial Ace', pp: 32},
+        {move: 'Night Slash', pp: 24}, {move: 'U-turn', pp: 32}
+      ]}],
+      side: {id: 'p1', pokemon: [{
+        details: 'Gligar, L5, M', condition: '23/23', active: true,
+        stats: {atk: 17, def: 17, spa: 9, spd: 13, spe: 19},
+        moves: ['earthquake', 'aerialace', 'nightslash', 'uturn'],
+        item: 'oranberry', ability: 'hypercutter'
+      }]}
+    }
+  };
+  const res = await fetch('/api/analyze', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)
+  });
+  showTab('live');
+  renderLive(await res.json());
+}
+
+async function reviewReplay() {
+  const body = {
+    replayUrl: document.getElementById('replayUrl').value,
+    rawLog: document.getElementById('rawLog').value,
+    perspective: document.getElementById('perspective').value,
+  };
+  const res = await fetch('/api/review', {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  if (!res.ok) { alert('Review error: ' + await res.text()); return; }
+  const data = await res.json();
+  document.getElementById('reviewResult').classList.remove('hidden');
+  document.getElementById('reviewSummary').textContent = `${data.label} · Accuracy: ${data.accuracy}%`;
+  const svg = document.getElementById('winChart');
+  const tl = data.timeline || [];
+  if (tl.length > 0) {
+    const pts = tl.map((t, i) => {
+      const x = tl.length === 1 ? 400 : 30 + (i / (tl.length - 1)) * 740;
+      const y = 160 - (t.win_pct / 100) * 140;
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    }).join(' ');
+    svg.innerHTML = `<line x1="20" y1="90" x2="780" y2="90" stroke="#2a344d" stroke-dasharray="4 4"/>` +
+      `<polyline fill="none" stroke="#38bdf8" stroke-width="3" points="${pts}"/>`;
+  }
+  document.getElementById('reviewTurns').innerHTML = tl.map(t => `
+    <tr>
+      <td>T${t.turn}</td><td>${t.played}</td><td><b>${t.best}</b></td>
+      <td>${t.win_pct.toFixed(1)}%</td><td>-${t.drop_pct.toFixed(1)}%</td>
+      <td><span class="grade ${t.grade}">${t.grade}</span></td>
+    </tr>
+  `).join('');
+}
+
+loadStatus();
+pollRooms();
+setInterval(pollRooms, 2500);
+</script>
+</body>
+</html>

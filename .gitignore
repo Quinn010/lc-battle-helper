@@ -1,0 +1,30 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Rust / Maturin build artifacts
+engine/target/
+*.so
+*.pyd
+*.dylib
+*.whl
+
+# Node
+tools/oracle/node_modules/
+node_modules/
+
+# Model weights & raw scrapes
+checkpoints/*.pt
+checkpoints/*.pth
+checkpoints/*.onnx
+data/replays_raw/
+
+# Misc / OS / IDE
+.DS_Store
+.vscode/
+.idea/
+*.log
