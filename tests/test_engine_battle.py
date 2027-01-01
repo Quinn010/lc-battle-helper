@@ -112,3 +112,174 @@ def test_parallel_throughput_benchmark():
     gps = 500.0 / max(dt, 1e-6)
     print(f"\n[bench] 500 Gen 4 LC games ({total_turns} turns) in {dt:.3f}s -> {gps:.0f} games/sec ({total_turns/dt:.0f} turns/sec)")
     assert gps > 100.0
+
+
+def test_gen5_team_preview_vs_gen4_blind_leads():
+    import numpy as np
+
+    dex4 = load_dex(4)
+    teams4 = load_teams(4, limit=4)
+    b4 = lc_sim.Battle(dex4, teams4[0], teams4[1])
+    tok4, _ids4, _gf4, _m4, pf4 = b4.encode_v2(side=0, hidden=True)
+    tok4_arr = np.asarray(tok4, dtype=np.float32).reshape(lc_sim.N_TOKENS, lc_sim.TOKEN_DIM)
+    pf4_arr = np.asarray(pf4, dtype=np.float32).reshape(6, 6, lc_sim.PAIR_DIM)
+    # Gen 4 is blind: bench foes j=1..5 are strictly hidden
+    for j in range(1, 6):
+        assert np.all(tok4_arr[12:16, 18 + j * 4 : 18 + (j + 1) * 4] == 0.0)
+        assert np.all(pf4_arr[:, j, :] == 0.0)
+
+    dex5 = load_dex(5)
+    teams5 = load_teams(5, limit=4)
+    b5 = lc_sim.Battle(dex5, teams5[0], teams5[1])
+    tok5, ids5, _gf5, _m5, pf5 = b5.encode_v2(side=0, hidden=True)
+    tok5_arr = np.asarray(tok5, dtype=np.float32).reshape(lc_sim.N_TOKENS, lc_sim.TOKEN_DIM)
+    ids5_arr = np.asarray(ids5, dtype=np.int32).reshape(lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN)
+    pf5_arr = np.asarray(pf5, dtype=np.float32).reshape(6, 6, lc_sim.PAIR_DIM)
+    # Gen 5 Team Preview reveals all 6 opponent species on Turn 1
+    for j in range(1, 6):
+        assert ids5_arr[6 + j, 0] > 0, f"Gen 5 bench species {j} should be revealed"
+        # Unrevealed bench ability & item IDs stay strictly hidden (0)
+        assert ids5_arr[6 + j, 1] == 0, f"Gen 5 bench ability {j} leaked"
+        assert ids5_arr[6 + j, 2] == 0, f"Gen 5 bench item {j} leaked"
+    assert any(tok5_arr[12 + m, 18 + 1 * 4 + 3] == 1.0 for m in range(4))
+    assert np.any(pf5_arr[:, 1, :] != 0.0)
+
+
+def test_trapping_abilities_and_gen6_ghost_escape():
+    dex5 = load_dex(5)
+    # Grounded Mienfoo is trapped by Arena Trap Diglett
+    b_trap = lc_sim.Battle(
+        dex5,
+        [make_mon("Mienfoo", item="Eviolite", ability="Regenerator", moves=["Drain Punch"]),
+         make_mon("Staryu", item="Eviolite", ability="Natural Cure", moves=["Scald"])],
+        [make_mon("Diglett", item="Focus Sash", ability="Arena Trap", moves=["Earthquake"])],
+    )
+    legal = b_trap.legal_actions(0)
+    assert 0 in legal
+    assert not any(4 <= a < 9 for a in legal), f"Grounded Mienfoo should be trapped, got {legal}"
+
+    # Flying Vullaby is NOT trapped by Arena Trap Diglett
+    b_fly = lc_sim.Battle(
+        dex5,
+        [make_mon("Vullaby", item="Eviolite", ability="Overcoat", moves=["Brave Bird"]),
+         make_mon("Staryu", item="Eviolite", ability="Natural Cure", moves=["Scald"])],
+        [make_mon("Diglett", item="Focus Sash", ability="Arena Trap", moves=["Earthquake"])],
+    )
+    assert any(4 <= a < 9 for a in b_fly.legal_actions(0))
+
+    # Shed Shell escapes Arena Trap
+    b_shed = lc_sim.Battle(
+        dex5,
+        [make_mon("Mienfoo", item="Shed Shell", ability="Regenerator", moves=["Drain Punch"]),
+         make_mon("Staryu", item="Eviolite", ability="Natural Cure", moves=["Scald"])],
+        [make_mon("Diglett", item="Focus Sash", ability="Arena Trap", moves=["Earthquake"])],
+    )
+    assert any(4 <= a < 9 for a in b_shed.legal_actions(0))
+
+    # Gen 6+ Ghost-type Honedge escapes Magnet Pull & Arena Trap
+    dex6 = load_dex(6)
+    b_ghost = lc_sim.Battle(
+        dex6,
+        [make_mon("Honedge", item="Eviolite", ability="No Guard", moves=["Shadow Sneak"]),
+         make_mon("Mienfoo", item="Eviolite", ability="Regenerator", moves=["Drain Punch"])],
+        [make_mon("Magnemite", item="Choice Scarf", ability="Magnet Pull", moves=["Thunderbolt"])],
+    )
+    assert any(4 <= a < 9 for a in b_ghost.legal_actions(0))
+
+
+def test_iron_barbs_contact_chip():
+    dex5 = load_dex(5)
+    # Contact move takes floor(max_hp / 8) chip from Iron Barbs Ferroseed
+    b_c = lc_sim.Battle(
+        dex5,
+        [make_mon("Mienfoo", item="Eviolite", ability="Regenerator", moves=["Tackle"])],
+        [make_mon("Ferroseed", item="Eviolite", ability="Iron Barbs", moves=["Protect"])],
+    )
+    hp0_before = b_c.snapshot()["sides"][0]["team"][0]["cur_hp"]
+    b_c.step(0, 1, seed=7)
+    snap_c = b_c.snapshot()
+    hp0_after = snap_c["sides"][0]["team"][0]["cur_hp"]
+    expected_chip = max(1, hp0_before // 8)
+    assert hp0_before - hp0_after == expected_chip
+
+    # Non-contact move (Shadow Ball) takes 0 chip
+    b_nc = lc_sim.Battle(
+        dex5,
+        [make_mon("Gastly", item="Life Orb", ability="Levitate", moves=["Shadow Ball"])],
+        [make_mon("Ferroseed", item="Eviolite", ability="Iron Barbs", moves=["Stealth Rock"])],
+    )
+    hp_nc_before = b_nc.snapshot()["sides"][0]["team"][0]["cur_hp"]
+    b_nc.step(0, 1, seed=7)
+    # Gastly only takes LO recoil (1 HP), NOT Iron Barbs chip
+    hp_nc_after = b_nc.snapshot()["sides"][0]["team"][0]["cur_hp"]
+    assert hp_nc_before - hp_nc_after <= 2
+
+    # Magic Guard takes 0 chip even on contact
+    b_mg = lc_sim.Battle(
+        dex5,
+        [make_mon("Abra", item="", ability="Magic Guard", moves=["Tackle"])],
+        [make_mon("Ferroseed", item="Eviolite", ability="Iron Barbs", moves=["Protect"])],
+    )
+    hp_mg_before = b_mg.snapshot()["sides"][0]["team"][0]["cur_hp"]
+    b_mg.step(0, 1, seed=7)
+    assert b_mg.snapshot()["sides"][0]["team"][0]["cur_hp"] == hp_mg_before
+
+
+def test_gen6_grass_powder_immunity_and_gen7_prankster_dark_and_z_protect():
+    # Spore fails vs Grass-type Foongus in Gen 6, succeeds in Gen 5
+    dex5 = load_dex(5)
+    b5 = lc_sim.Battle(
+        dex5,
+        [make_mon("Foongus", item="Eviolite", ability="Regenerator", moves=["Spore"])],
+        [make_mon("Foongus", item="Eviolite", ability="Regenerator", moves=["Tackle"])],
+    )
+    b5.step(0, 0, seed=1)
+    assert b5.snapshot()["sides"][1]["team"][0]["status"] == "sleep"
+
+    dex6 = load_dex(6)
+    b6 = lc_sim.Battle(
+        dex6,
+        [make_mon("Foongus", item="Eviolite", ability="Regenerator", moves=["Spore"])],
+        [make_mon("Foongus", item="Eviolite", ability="Regenerator", moves=["Tackle"])],
+    )
+    b6.step(0, 0, seed=1)
+    assert b6.snapshot()["sides"][1]["team"][0]["status"] == "none"
+
+    # Gen 7 Prankster Taunt fails vs Dark-type Pawniard, while Substitute succeeds
+    dex7 = load_dex(7)
+    b_pr = lc_sim.Battle(
+        dex7,
+        [make_mon("Cottonee", item="Berry Juice", ability="Prankster", moves=["Taunt", "Substitute"])],
+        [make_mon("Pawniard", item="Eviolite", ability="Defiant", moves=["Knock Off"])],
+    )
+    b_pr.step(0, 1, seed=2)
+    assert b_pr.snapshot()["sides"][1]["team"][0]["taunt_turns"] == 0
+
+    b_sub = lc_sim.Battle(
+        dex7,
+        [make_mon("Cottonee", item="Berry Juice", ability="Prankster", moves=["Substitute"])],
+        [make_mon("Pawniard", item="Eviolite", ability="Defiant", moves=["Swords Dance"])],
+    )
+    b_sub.step(0, 0, seed=2)
+    assert b_sub.snapshot()["sides"][0]["team"][0]["sub_hp"] > 0
+
+    # Gen 7 Z-Move through Protect deals ~25% damage (use Steel-type Ferroseed so unblocked hit isn't capped at 21 HP)
+    b_unb = lc_sim.Battle(
+        dex7,
+        [make_mon("Vullaby", item="Flyinium Z", ability="Weak Armor", moves=["Brave Bird"])],
+        [make_mon("Ferroseed", item="Eviolite", ability="Iron Barbs", moves=["Protect"])],
+    )
+    hp_full = b_unb.snapshot()["sides"][1]["team"][0]["cur_hp"]
+    b_unb.step(9, 1, seed=9)
+    dmg_unb = hp_full - b_unb.snapshot()["sides"][1]["team"][0]["cur_hp"]
+
+    b_pro = lc_sim.Battle(
+        dex7,
+        [make_mon("Vullaby", item="Flyinium Z", ability="Weak Armor", moves=["Brave Bird"])],
+        [make_mon("Ferroseed", item="Eviolite", ability="Iron Barbs", moves=["Protect"])],
+    )
+    hp_pro = b_pro.snapshot()["sides"][1]["team"][0]["cur_hp"]
+    b_pro.step(9, 0, seed=9)
+    dmg_pro = hp_pro - b_pro.snapshot()["sides"][1]["team"][0]["cur_hp"]
+    assert dmg_pro > 0 and dmg_pro * 2 < dmg_unb, f"Expected Z-through-Protect ~25%, got {dmg_pro} vs {dmg_unb}"
+

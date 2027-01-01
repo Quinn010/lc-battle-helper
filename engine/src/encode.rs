@@ -311,7 +311,16 @@ pub fn encode_observation_v2(
         let om = &battle.sides[opp].team[opp_order[j]];
         let visible = !hidden || om.revealed;
         if visible && !om.is_fainted() {
-            opp_dms[j] = Some(om.to_damage_mon(dex));
+            let mut dm = om.to_damage_mon(dex);
+            if hidden && j > 0 {
+                if !om.item_revealed {
+                    dm.item_id = 0;
+                }
+                if !om.ability_revealed {
+                    dm.ability_id = 0;
+                }
+            }
+            opp_dms[j] = Some(dm);
         }
     }
 
@@ -410,11 +419,14 @@ pub fn encode_observation_v2(
                     best_eff = eff;
                 }
                 let stab = if mi.types[0] == mv.move_type || mi.types[1] == mv.move_type { 1.5 } else { 1.0 };
-                let (off_s, def_s) = if mv.category == Category::Physical {
+                let (off_s, mut def_s) = if mv.category == Category::Physical {
                     (mi.stats[ATK] as f32, mj.stats[DEF].max(1) as f32)
                 } else {
                     (mi.stats[SPA] as f32, mj.stats[SPD].max(1) as f32)
                 };
+                if (!hidden || mj.item_revealed) && (dex.item_flag(mj.item_id) & 1) != 0 && mj.nfe {
+                    def_s *= 1.5;
+                }
                 let threat = ((mv.base_power as f32) / 120.0) * stab * eff * (off_s / def_s);
                 if threat > best_threat {
                     best_threat = threat;

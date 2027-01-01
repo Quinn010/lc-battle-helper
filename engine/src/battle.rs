@@ -351,8 +351,15 @@ impl Battle {
             wish_hp: 0,
             z_used: false,
         };
-        s0.team[0].revealed = true;
-        s1.team[0].revealed = true;
+        if gen >= 5 {
+            for i in 0..6 {
+                s0.team[i].revealed = true;
+                s1.team[i].revealed = true;
+            }
+        } else {
+            s0.team[0].revealed = true;
+            s1.team[0].revealed = true;
+        }
         Self {
             gen,
             sides: [s0, s1],
@@ -469,10 +476,12 @@ impl Battle {
             mask[13] = true;
         }
 
-        for a in 4..9 {
-            if let Some(slot) = side.bench_slot_for_action(a) {
-                if !side.team[slot].is_fainted() {
-                    mask[a] = true;
+        if !self.is_trapped(side_idx, dex) {
+            for a in 4..9 {
+                if let Some(slot) = side.bench_slot_for_action(a) {
+                    if !side.team[slot].is_fainted() {
+                        mask[a] = true;
+                    }
                 }
             }
         }
@@ -480,6 +489,38 @@ impl Battle {
             mask[13] = true;
         }
         mask
+    }
+
+    pub fn is_trapped(&self, side_idx: usize, dex: &Dex) -> bool {
+        if self.need_switch[side_idx] {
+            return false;
+        }
+        let mon = self.sides[side_idx].active_mon();
+        let opp = self.sides[1 - side_idx].active_mon();
+        if mon.is_fainted() || opp.is_fainted() {
+            return false;
+        }
+        if self.gen >= 6 && has_type_id(mon.types, dex.type_id("ghost")) {
+            return false;
+        }
+        if self.gen >= 4 && dex.item_key(mon.item_id) == "shedshell" {
+            return false;
+        }
+        let mon_ab = dex.ability_key(mon.ability_id);
+        if mon_ab == "runaway" {
+            return false;
+        }
+        let opp_ab = dex.ability_key(opp.ability_id);
+        if opp_ab == "shadowtag" && mon_ab != "shadowtag" {
+            return true;
+        }
+        if opp_ab == "arenatrap" && mon.is_grounded(dex) {
+            return true;
+        }
+        if opp_ab == "magnetpull" && has_type_id(mon.types, dex.type_id("steel")) {
+            return true;
+        }
+        false
     }
 
     pub fn legal_actions(&self, side_idx: usize, dex: &Dex) -> Vec<u8> {
@@ -770,13 +811,24 @@ impl Battle {
                 self.sides[att].active_mon_mut().protect_streak = 0;
             }
 
-            // Blocked by Protect?
+            // Blocked by Protect? (Gen 7 Z-Moves deal 25% damage through Protect)
+            let z_through_protect = self.sides[def].active_mon().protected && mv.protect_flag && use_z;
             if self.sides[def].active_mon().protected && mv.protect_flag && !use_z {
                 continue;
             }
 
             // Psychic Terrain blocks positive priority moves vs grounded target (Gen 7+)
             if self.gen >= 7 && self.terrain == 4 && mv.priority > 0 && self.sides[def].active_mon().is_grounded(dex) {
+                continue;
+            }
+
+            // Prankster-boosted opponent-targeted status moves fail vs Dark-types (Gen 7+)
+            if self.gen >= 7
+                && mv.category == Category::Status
+                && dex.ability_key(self.sides[att].active_mon().ability_id) == "prankster"
+                && is_opp_targeted_status(&mv)
+                && has_type_id(self.sides[def].active_mon().types, dex.type_id("dark"))
+            {
                 continue;
             }
 
@@ -787,6 +839,17 @@ impl Battle {
                 let d_slot = if d_act < 4 { d_act as usize } else if (9..13).contains(&d_act) { (d_act - 9) as usize } else { 0 };
                 let d_mid = self.sides[def].active_mon().moves[d_slot];
                 if d_mid != 0 && dex.moves[d_mid as usize].category == Category::Status {
+                    continue;
+                }
+            }
+
+            // Powder/spore immunity for Grass-types, Overcoat, and Safety Goggles (Gen 6+)
+            if self.gen >= 6 && is_powder_move(&mv.key) {
+                let dmon = self.sides[def].active_mon();
+                if has_type_id(dmon.types, dex.type_id("grass"))
+                    || dex.ability_key(dmon.ability_id) == "overcoat"
+                    || dex.item_key(dmon.item_id) == "safetygoggles"
+                {
                     continue;
                 }
             }
@@ -861,6 +924,9 @@ impl Battle {
                 if pursuit_boost[att] {
                     dmg = dmg.saturating_mul(2);
                 }
+                if z_through_protect {
+                    dmg = (dmg / 4).max(1);
+                }
 
                 // Substitute absorbs hit unless bypass_sub
                 if self.sides[def].active_mon().sub_hp > 0 && !mv.bypass_sub {
@@ -869,6 +935,15 @@ impl Battle {
                 } else {
                     let actual = self.sides[def].active_mon_mut().apply_damage(dmg, dex, true);
                     total_dmg = total_dmg.saturating_add(actual);
+                    if mv.contact && actual > 0 && !self.sides[att].active_mon().is_fainted() {
+                        let def_ab = dex.ability_key(self.sides[def].active_mon().ability_id);
+                        let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
+                        if matches!(def_ab, "ironbarbs" | "roughskin") && att_ab != "magicguard" {
+                            let chip = (self.sides[att].active_mon().stats[HP] / 8).max(1);
+                            self.sides[att].active_mon_mut().apply_damage(chip, dex, false);
+                            self.sides[def].active_mon_mut().ability_revealed = true;
+                        }
+                    }
                 }
 
                 // Knock Off removes item (Gen 3-8)
@@ -892,7 +967,7 @@ impl Battle {
                 }
 
                 // Secondary effects
-                if mv.sec_chance > 0 && !self.sides[def].active_mon().is_fainted() {
+                if mv.sec_chance > 0 && !z_through_protect && !self.sides[def].active_mon().is_fainted() {
                     let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
                     let chance = if att_ab == "serenegrace" { (mv.sec_chance as u16 * 2).min(100) as u8 } else { mv.sec_chance };
                     if att_ab != "sheerforce" && rng.gen_range(0..100u8) < chance {
@@ -1216,4 +1291,33 @@ impl Battle {
 
 fn has_type_id(types: [u8; 2], tid: Option<u8>) -> bool {
     tid.map(|t| types[0] == t || types[1] == t).unwrap_or(false)
+}
+
+fn is_powder_move(key: &str) -> bool {
+    matches!(
+        key,
+        "spore" | "sleeppowder" | "stunspore" | "poisonpowder" | "ragepowder" | "cottonspore" | "powder" | "magicpowder"
+    )
+}
+
+fn is_opp_targeted_status(mv: &crate::dex::MoveData) -> bool {
+    if matches!(
+        mv.key.as_str(),
+        "substitute" | "protect" | "detect" | "rest" | "wish" | "trickroom"
+            | "shellsmash" | "swordsdance" | "dragondance" | "nastyplot" | "calmmind"
+            | "bulkup" | "agility" | "rockpolish" | "irondefense" | "amnesia"
+            | "quiverdance" | "tailglow" | "bellydrum" | "workup" | "growth" | "coil" | "honeclaws"
+    ) || mv.heal_den > 0
+        || mv.weather > 0
+        || mv.terrain > 0
+        || matches!(mv.side_cond, 5 | 6 | 7 | 8)
+    {
+        return false;
+    }
+    mv.status != 0
+        || mv.volatile != 0
+        || mv.force_switch
+        || mv.key == "defog"
+        || matches!(mv.side_cond, 1 | 2 | 3 | 4)
+        || mv.boosts.iter().any(|&x| x < 0)
 }
