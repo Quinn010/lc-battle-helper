@@ -133,7 +133,13 @@ def _build_pe_state(snap: dict[str, Any], pe_mod: Any) -> Any:
             speed_boost=int(bo[5]),
         )
 
-    w = str(snap["weather"])
+    w_map = {
+        "sunnyday": "sun",
+        "raindance": "rain",
+        "sandstorm": "sand",
+        "hail": "hail",
+    }
+    w = w_map.get(str(snap["weather"]), "none")
     w_turns = int(snap["weather_turns"])
     if w_turns == 255:
         w_turns = -1
@@ -141,7 +147,7 @@ def _build_pe_state(snap: dict[str, Any], pe_mod: Any) -> Any:
     return pe_mod.State(
         side_one=_build_side(snap["sides"][1]),  # Foul Play = side 1
         side_two=_build_side(snap["sides"][0]),  # Our model = side 0
-        weather=w if w in ("sunnyday", "raindance", "sandstorm", "hail") else "none",
+        weather=w,
         weather_turns_remaining=w_turns if w != "none" else 0,
         terrain=t if t in ("electricterrain", "grassyterrain", "mistyterrain", "psychicterrain") else "none",
         terrain_turns_remaining=int(snap["terrain_turns"]) if t != "none" else 0,
