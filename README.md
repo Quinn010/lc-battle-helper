@@ -32,11 +32,19 @@ A live Pokémon Showdown battle assistant, ultra-fast Rust Gen 3–8 LC simulato
 ## Quickstart
 
 ### 1. Start the Local Companion Server
-```bash
-source .venv/bin/activate
-uvicorn server.app:app --host 127.0.0.1 --port 8765
-```
-Open **http://127.0.0.1:8765** in your browser for the Live Monitor, Replay Reviewer, and DPP LC Demo Position.
+Drop your trained checkpoint (e.g. `gen4lc_v2.pt` from Google Drive) into `checkpoints/` — the server automatically prefers `*_v2.pt` and enables `NN v2 + CRN` mode!
+
+- **Mac / Linux (1 command):**
+  ```bash
+  chmod +x scripts/install_local.sh && ./scripts/install_local.sh
+  ```
+- **Windows (PowerShell):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\install_local.ps1
+  ```
+  *(After first setup, double-click `scripts\run_helper.bat` anytime.)*
+
+Open **http://127.0.0.1:8765** for the **Live Monitor**, **Play vs Gen 4 LC Bot Arena** (with hidden-info **Coach Hint**), and **Replay Reviewer**.
 
 ### 2. Install Live Overlay on Pokémon Showdown
 - **Chrome Extension (Recommended):**

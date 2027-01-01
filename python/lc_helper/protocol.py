@@ -95,6 +95,8 @@ class BattleStateTracker:
             "p2": {"stealth_rock": False, "spikes": 0, "toxic_spikes": 0, "sticky_web": False, "reflect": 0, "light_screen": 0, "aurora_veil": 0, "tailwind": 0},
         }
         self.force_switch: bool = False
+        self.trapped: bool = False
+        self.disabled_move_ids: set[str] = set()
         self.request: dict[str, Any] | None = None
         self.last_log_count: int = 0
         self._raw_log_lines: list[str] = []
@@ -163,6 +165,8 @@ class BattleStateTracker:
         self.request = request
         if request.get("forceSwitch"):
             self.force_switch = True
+            self.trapped = False
+            self.disabled_move_ids.clear()
         else:
             self.force_switch = False
 
@@ -185,8 +189,13 @@ class BattleStateTracker:
                 mon.fainted = st == "fnt" or cur == 0
                 mon.active = bool(p.get("active", False))
                 mon.revealed = True
-                if p.get("item"):
-                    mon.item = self.lib._item_name_by_id.get(to_id(p["item"]), p["item"])
+                if "item" in p:
+                    if p.get("item"):
+                        mon.item = self.lib._item_name_by_id.get(to_id(p["item"]), p["item"])
+                        mon.item_lost = False
+                    else:
+                        mon.item = ""
+                        mon.item_lost = True
                 if p.get("ability") or p.get("baseAbility"):
                     ab = p.get("ability") or p.get("baseAbility")
                     mon.ability = self.lib._abil_name_by_id.get(to_id(ab), ab)
@@ -207,17 +216,129 @@ class BattleStateTracker:
                 if mon.active:
                     self.active_species[self.my_side] = sp
 
-        # Read active move PP from request.active[0]
+        # Read active move PP, disabled flags, and trapped flag from request.active[0]
         act_list = request.get("active")
         if isinstance(act_list, list) and act_list:
             act0 = act_list[0] or {}
+            self.disabled_move_ids.clear()
+            self.trapped = bool(act0.get("trapped", False))
             my_sp = self.active_species[self.my_side]
             if my_sp and my_sp in self.sides[self.my_side]:
                 mon = self.sides[self.my_side][my_sp]
                 for mv_obj in act0.get("moves", []):
                     mn = mv_obj.get("move")
+                    mid = to_id(mv_obj.get("id") or mn or "")
                     if mn and "pp" in mv_obj:
-                        mon.pp[to_id(mn)] = int(mv_obj["pp"])
+                        mon.pp[mid] = int(mv_obj["pp"])
+                    if mid and (mv_obj.get("disabled") or ("pp" in mv_obj and int(mv_obj["pp"]) <= 0)):
+                        self.disabled_move_ids.add(mid)
+
+    def prescan_own_team_from_replay(self, lines: list[str]) -> None:
+        """Populate ONLY self.my_side team/moves/items/abilities/spreads from a full replay log.
+
+        Used exclusively for offline replay review & human-replay agreement benchmarks where no
+        Showdown `request` object exists. Never inspects or populates `self.opp_side`.
+        """
+        side = self.my_side
+        discovered: list[str] = []
+        seen_sp: set[str] = set()
+        revealed_moves: dict[str, list[str]] = {}
+        revealed_item: dict[str, str] = {}
+        revealed_abil: dict[str, str] = {}
+        cur_active = ""
+
+        def _register_sp(raw_details: str) -> str:
+            sp = self.lib.canonical_species(_parse_details_species(raw_details))
+            if sp and sp not in seen_sp and len(discovered) < 6:
+                seen_sp.add(sp)
+                discovered.append(sp)
+            return sp
+
+        for raw in lines:
+            line = raw.strip()
+            if not line.startswith("|"):
+                continue
+            parts = line.split("|")
+            cmd = parts[1] if len(parts) > 1 else ""
+
+            if cmd == "poke" and len(parts) >= 4 and parts[2] == side:
+                _register_sp(parts[3])
+            elif cmd in ("switch", "drag", "replace") and len(parts) >= 4 and parts[2].startswith(f"{side}a:"):
+                cur_active = _register_sp(parts[3])
+            elif cmd == "move" and len(parts) >= 4 and parts[2].startswith(f"{side}a:") and cur_active:
+                mv_raw = parts[3].strip()
+                mv_name = self.lib._move_name_by_id.get(to_id(mv_raw), mv_raw)
+                mvs = revealed_moves.setdefault(cur_active, [])
+                if mv_name and to_id(mv_name) not in {to_id(x) for x in mvs}:
+                    mvs.append(mv_name)
+            elif cmd in ("-item", "-enditem") and len(parts) >= 4 and parts[2].startswith(f"{side}a:") and cur_active:
+                if cur_active not in revealed_item:
+                    it_raw = parts[3].strip()
+                    revealed_item[cur_active] = self.lib._item_name_by_id.get(to_id(it_raw), it_raw)
+            elif cmd == "-ability" and len(parts) >= 4 and parts[2].startswith(f"{side}a:") and cur_active:
+                if cur_active not in revealed_abil:
+                    ab_raw = parts[3].strip()
+                    revealed_abil[cur_active] = self.lib._abil_name_by_id.get(to_id(ab_raw), ab_raw)
+
+            # Check [from] item:/ability: tags attributed to our active mon
+            if cur_active and len(parts) >= 3 and parts[2].startswith(f"{side}a:"):
+                for p in parts[3:]:
+                    pl = p.strip()
+                    if pl.startswith("[from] item:") and cur_active not in revealed_item:
+                        it_raw = pl.split("item:", 1)[1].strip()
+                        revealed_item[cur_active] = self.lib._item_name_by_id.get(to_id(it_raw), it_raw)
+                    elif pl.startswith("[from] ability:") and cur_active not in revealed_abil:
+                        ab_raw = pl.split("ability:", 1)[1].strip()
+                        revealed_abil[cur_active] = self.lib._abil_name_by_id.get(to_id(ab_raw), ab_raw)
+
+        # Pad remaining slots up to 6 with co-occurrence priors if fewer than 6 appeared
+        if len(discovered) < 6:
+            preds = self.lib.predict_unrevealed_teammates(discovered, top_k=10)
+            for sp_pred, _ in preds:
+                if len(discovered) >= 6:
+                    break
+                if sp_pred not in seen_sp:
+                    seen_sp.add(sp_pred)
+                    discovered.append(sp_pred)
+
+        for sp in discovered[:6]:
+            mon = self._ensure_mon(side, sp)
+            mon.hp_cur = 100
+            mon.hp_max = 100
+            mon.pixel_mode = True
+            mon.revealed = True
+
+            # Moves: revealed first, topped up to 4 from move_priors
+            mvs = list(dict.fromkeys(revealed_moves.get(sp, [])))[:4]
+            rev_ids = {to_id(m) for m in mvs}
+            if len(mvs) < 4:
+                for mv_name in self.lib.move_priors(sp).keys():
+                    if len(mvs) >= 4:
+                        break
+                    if to_id(mv_name) not in rev_ids:
+                        mvs.append(mv_name)
+                        rev_ids.add(to_id(mv_name))
+            mon.moves = mvs or ["Tackle"]
+
+            if not mon.item:
+                if sp in revealed_item:
+                    mon.item = revealed_item[sp]
+                else:
+                    it_priors = self.lib.item_priors(sp)
+                    mon.item = next(iter(it_priors.keys()), "")
+            if not mon.ability:
+                if sp in revealed_abil:
+                    mon.ability = revealed_abil[sp]
+                else:
+                    ab_priors = self.lib.ability_priors(sp)
+                    mon.ability = next(iter(ab_priors.keys()), "")
+            sp_cands = self.lib.spread_priors(sp)
+            if sp_cands:
+                top_sp = sp_cands[0]
+                mon.nature = top_sp["nature"]
+                mon.evs = dict(top_sp["evs"])
+                mon.ivs = dict(top_sp["ivs"])
+                mon.stats = dict(top_sp["stats"])
 
     def _ensure_mon(self, side: str, species: str) -> MonState:
         canon = self.lib.canonical_species(species)

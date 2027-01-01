@@ -94,3 +94,55 @@ def test_online_opp_model_weights_update():
     assert tr.opp_model_weights["neural"] > w_before["neural"]
     assert abs(sum(tr.opp_model_weights.values()) - 1.0) < 1e-6
 
+
+def test_disabled_moves_and_trapped_request_filtering():
+    tr = BattleStateTracker("gen4lc", "p1")
+    req = {
+        "active": [{
+            "trapped": True,
+            "moves": [
+                {"move": "Shadow Ball", "id": "shadowball", "pp": 24, "disabled": False},
+                {"move": "Sludge Bomb", "id": "sludgebomb", "pp": 16, "disabled": True},
+                {"move": "Trick", "id": "trick", "pp": 16, "disabled": True},
+                {"move": "Thunderbolt", "id": "thunderbolt", "pp": 24, "disabled": True},
+            ],
+        }],
+        "side": {
+            "id": "p1",
+            "pokemon": [
+                {
+                    "details": "Gastly, L5",
+                    "condition": "19/19",
+                    "active": True,
+                    "stats": {"atk": 9, "def": 9, "spa": 19, "spd": 9, "spe": 17},
+                    "moves": ["shadowball", "sludgebomb", "trick", "thunderbolt"],
+                    "item": "choicescarf",
+                    "ability": "levitate",
+                },
+                {
+                    "details": "Gligar, L5",
+                    "condition": "23/23",
+                    "active": False,
+                    "stats": {"atk": 17, "def": 17, "spa": 9, "spd": 13, "spe": 19},
+                    "moves": ["earthquake", "aerialace", "nightslash", "uturn"],
+                    "item": "oranberry",
+                    "ability": "hypercutter",
+                },
+            ],
+        },
+    }
+    tr.apply_request(req)
+    tr.sync_log([
+        "|gen|4",
+        "|tier|[Gen 4] LC",
+        "|start",
+        "|switch|p1a: Gastly|Gastly, L5|19/19",
+        "|switch|p2a: Machop|Machop, L5|100/100",
+        "|turn|2",
+    ])
+    assert tr.trapped is True
+    assert tr.disabled_move_ids == {"sludgebomb", "trick", "thunderbolt"}
+
+    res = analyze_position(tr, n_worlds=4, rollouts_per_world=1, seed=11, deepen=False)
+    labels = [a["label"] for a in res["actions"]]
+    assert labels == ["Shadow Ball"], f"Expected only Shadow Ball, got {labels}"

@@ -19,6 +19,7 @@ import lc_sim
 
 from .evaluator import Evaluator, get_evaluator
 from .protocol import BattleStateTracker
+from .setlib import to_id
 
 
 def regret_matching(payoff: np.ndarray, iters: int = 200) -> tuple[np.ndarray, np.ndarray, float]:
@@ -295,6 +296,7 @@ def analyze_position(
     deepen: bool = True,
     playout_depth: int = 8,
     playout_futures: int = 16,
+    fast_cpu: bool = True,
 ) -> dict[str, Any]:
     """Run simultaneous-move 1-ply equilibrium search + batched CRN multi-turn play-outs."""
     t0 = time.perf_counter()
@@ -303,6 +305,8 @@ def analyze_position(
     my_idx = 0 if tracker.my_side == "p1" else 1
     opp_idx = 1 - my_idx
     obs_v = int(getattr(ev, "obs_version", 1))
+    is_cpu_nn = (ev.mode == "neural" and getattr(getattr(ev, "device", None), "type", "cpu") == "cpu")
+    use_fast_cpu = bool(fast_cpu and is_cpu_nn)
 
     worlds = [tracker.build_world_battle(rng) for _ in range(max(1, n_worlds))]
     w0 = worlds[0]
@@ -315,6 +319,17 @@ def analyze_position(
 
     our_acts = w0.legal_actions(my_idx)
     their_acts = w0.legal_actions(opp_idx)
+    if tracker.disabled_move_ids or (tracker.trapped and not tracker.force_switch):
+        filtered_acts: list[int] = []
+        for a in our_acts:
+            if 4 <= a < 9 and tracker.trapped and not tracker.force_switch:
+                continue
+            if 0 <= a < 4 or 9 <= a < 13:
+                slot = a - 9 if a >= 9 else a
+                if slot < len(my_moves) and to_id(my_moves[slot]) in tracker.disabled_move_ids:
+                    continue
+            filtered_acts.append(a)
+        our_acts = filtered_acts if filtered_acts else [13]
     if not our_acts:
         our_acts = [13]
     if not their_acts:
@@ -322,7 +337,8 @@ def analyze_position(
 
     # Step 1: 1-ply parallel Rust matrix evaluation + Regret Matching (Nash & maximin safety)
     our_prior, root_val, opp_prior = ev.evaluate_root(w0, my_idx, uncertainty=unc_vec)
-    their_acts = sorted(their_acts, key=lambda a: float(opp_prior[a]), reverse=True)[:8]
+    opp_cap = 5 if use_fast_cpu else 8
+    their_acts = sorted(their_acts, key=lambda a: float(opp_prior[a]), reverse=True)[:opp_cap]
 
     def fmt_act(side_idx: int, act: int, is_ours: bool) -> tuple[str, str]:
         if act == 13:
@@ -339,23 +355,24 @@ def analyze_position(
         return action_label(w0, side_idx, act)
 
     collect_obs = (ev.mode == "neural")
+    leaf_worlds = worlds[:min(len(worlds), 3)] if use_fast_cpu else worlds
     if collect_obs and obs_v >= 2:
         raw_vals, raw5 = lc_sim.evaluate_matrix_ex(
-            worlds, my_idx, our_acts, their_acts,
+            leaf_worlds, my_idx, our_acts, their_acts,
             rollouts_per_world=rollouts_per_world,
             seed=seed,
             collect_obs=True,
             obs_version=obs_v,
         )
         if raw5 is not None:
-            n_leaf = len(our_acts) * len(their_acts) * len(worlds)
+            n_leaf = len(our_acts) * len(their_acts) * len(leaf_worlds)
             _, _, nn_vals = ev.evaluate_batch_bytes(raw5, n_leaf)  # type: ignore[attr-defined]
-            mat = nn_vals.reshape(len(our_acts), len(their_acts), len(worlds)).mean(axis=2)
+            mat = nn_vals.reshape(len(our_acts), len(their_acts), len(leaf_worlds)).mean(axis=2)
         else:
             mat = np.asarray(raw_vals, dtype=np.float64).reshape(len(our_acts), len(their_acts))
     else:
         raw_vals, leaf_obs = lc_sim.evaluate_matrix(
-            worlds, my_idx, our_acts, their_acts,
+            leaf_worlds, my_idx, our_acts, their_acts,
             rollouts_per_world=rollouts_per_world,
             seed=seed,
             collect_obs=collect_obs,
@@ -364,7 +381,7 @@ def analyze_position(
         if collect_obs and leaf_obs is not None:
             tok, ids, gf, am = leaf_obs
             nn_vals = ev.evaluate_leaves(tok, ids, gf, am, raw_vals)
-            mat = nn_vals.reshape(len(our_acts), len(their_acts), len(worlds)).mean(axis=2)
+            mat = nn_vals.reshape(len(our_acts), len(their_acts), len(leaf_worlds)).mean(axis=2)
         else:
             mat = np.asarray(raw_vals, dtype=np.float64).reshape(len(our_acts), len(their_acts))
 
@@ -387,7 +404,11 @@ def analyze_position(
         # CPU latency guard for neural play-outs
         eff_depth = playout_depth
         eff_futures = playout_futures
-        if ev.mode == "neural" and getattr(getattr(ev, "device", None), "type", "cpu") == "cpu":
+        if use_fast_cpu:
+            cands = sorted(cands, key=lambda a: (float(our_prior[a]) * 0.5 + ev_1ply[a] * 0.5), reverse=True)[:4]
+            eff_depth = min(eff_depth, 4)
+            eff_futures = min(eff_futures, 4)
+        elif is_cpu_nn:
             eff_depth = min(eff_depth, 6)
             eff_futures = min(eff_futures, 8)
 
@@ -456,6 +477,7 @@ def analyze_position(
         "turn": tracker.turn,
         "my_side": tracker.my_side,
         "engine_mode": f"{ev.mode}+search",
+        "arch_version": int(getattr(ev, "arch_version", 0)),
         "latency_ms": dt_ms,
         "win_pct": top_win_pct if playout_scores else round(game_val * 100.0, 1),
         "root_win_pct": round(root_val * 100.0, 1),
@@ -463,6 +485,7 @@ def analyze_position(
         "actions": ranked_actions,
         "damage_matrix": compute_damage_matrix(tracker),
         "opponent_intel": tracker.opponent_intel(),
+        "opp_model_weights": {k: round(float(v), 3) for k, v in tracker.opp_model_weights.items()},
         "field": {
             "weather": tracker.weather,
             "terrain": tracker.terrain,

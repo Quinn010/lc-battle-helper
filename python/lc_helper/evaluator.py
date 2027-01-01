@@ -25,6 +25,10 @@ ROOT = Path(__file__).resolve().parents[2]
 class Evaluator:
     mode: str = "heuristic"
     obs_version: int = 1
+    arch_version: int = 0
+
+    def summary(self) -> str:
+        return "Heuristic"
 
     def evaluate_root(self, battle: lc_sim.Battle, side: int, uncertainty: list[float] | None = None) -> tuple[np.ndarray, float, np.ndarray]:
         raise NotImplementedError
@@ -44,6 +48,10 @@ class Evaluator:
 class HeuristicEvaluator(Evaluator):
     mode = "heuristic"
     obs_version = 1
+    arch_version = 0
+
+    def summary(self) -> str:
+        return "Search"
 
     def evaluate_root(self, battle: lc_sim.Battle, side: int, uncertainty: list[float] | None = None) -> tuple[np.ndarray, float, np.ndarray]:
         our_p = np.asarray(battle.heuristic_policy(side), dtype=np.float64)
@@ -67,6 +75,10 @@ class NeuralEvaluator(Evaluator):
         self.model, self.meta = load_checkpoint(ckpt_path, device=self.device)
         self.model.eval()
         self.obs_version = int(getattr(self.model, "obs_version", 1))
+        self.arch_version = int(getattr(self.model, "arch_version", 1))
+
+    def summary(self) -> str:
+        return f"NN v{self.arch_version} + CRN"
 
     @torch.inference_mode()
     def evaluate_root(self, battle: lc_sim.Battle, side: int, uncertainty: list[float] | None = None) -> tuple[np.ndarray, float, np.ndarray]:

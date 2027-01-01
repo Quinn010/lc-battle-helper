@@ -105,3 +105,48 @@ def test_replay_review_raw_log():
     assert data["format"] == "gen4lc"
     assert len(data["timeline"]) >= 1
     assert 0.0 <= data["accuracy"] <= 100.0
+
+
+def test_arena_start_move_hint_and_search_mode():
+    # Start a Play-vs-Bot Arena match in Gen 4 LC
+    r_start = client.post("/api/arena/start", json={"format": "gen4lc", "botMode": "neural", "seed": 123})
+    assert r_start.status_code == 200
+    st = r_start.json()
+    aid = st["arenaId"]
+    assert st["format"] == "gen4lc"
+    assert st["turn"] == 1
+    assert st["legal_moves"] or st["legal_switches"]
+
+    # Ask for a hidden-info Coach Hint
+    r_hint = client.post("/api/arena/hint", json={"arenaId": aid, "searchMode": "fast"})
+    assert r_hint.status_code == 200
+    hint = r_hint.json()
+    assert len(hint["actions"]) >= 1
+    assert "opp_model_weights" in hint
+
+    # Play one turn
+    act = st["legal_moves"][0]["action"] if st["legal_moves"] else st["legal_switches"][0]["action"]
+    r_move = client.post("/api/arena/move", json={"arenaId": aid, "action": act})
+    assert r_move.status_code == 200
+    st2 = r_move.json()
+    assert st2["turn"] >= 1
+    assert len(st2["log"]) >= 2
+
+    # Check Fast vs Deep searchMode accepted on /api/analyze
+    p = {
+        "roomId": "test-deep",
+        "format": "gen4lc",
+        "mySide": "p1",
+        "nWorlds": 4,
+        "deepen": True,
+        "searchMode": "fast",
+        "log": ["|gen|4", "|tier|[Gen 4] LC", "|start", "|switch|p1a: Gligar|Gligar, L5|23/23", "|switch|p2a: Machop|Machop, L5|100/100", "|turn|1"],
+        "request": {
+            "active": [{"moves": [{"move": "Earthquake", "pp": 16}, {"move": "Aerial Ace", "pp": 32}]}],
+            "side": {"id": "p1", "pokemon": [{"details": "Gligar, L5", "condition": "23/23", "active": True, "stats": {"atk": 17, "def": 17, "spa": 9, "spd": 13, "spe": 19}, "moves": ["earthquake", "aerialace"], "item": "oranberry", "ability": "hypercutter"}]},
+        },
+    }
+    rf = client.post("/api/analyze", json=p)
+    assert rf.status_code == 200
+    assert rf.json()["searchMode"] == "fast"
+
