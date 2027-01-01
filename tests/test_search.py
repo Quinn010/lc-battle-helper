@@ -72,3 +72,25 @@ def test_search_all_6_lc_formats_and_latency(fmt: str, my_sp: str, my_moves: lis
     assert len(res["actions"]) >= 4
     assert res["damage_matrix"]["ours_vs_foe"]
     assert res["latency_ms"] < 500.0, f"{fmt} search too slow: {res['latency_ms']} ms"
+
+
+def test_online_opp_model_weights_update():
+    tr = BattleStateTracker("gen4lc", "p1")
+    tr.sync_log([
+        "|gen|4",
+        "|tier|[Gen 4] LC",
+        "|start",
+        "|switch|p1a: Gligar|Gligar, L5|23/23",
+        "|switch|p2a: Machop|Machop, L5|100/100",
+        "|turn|1",
+    ])
+    w_before = dict(tr.opp_model_weights)
+    tr.record_opp_predictions({
+        "neural": {"dynamicpunch": 0.90},
+        "heuristic": {"dynamicpunch": 0.10},
+        "greedy": {"dynamicpunch": 0.10},
+    })
+    tr.sync_log(tr._raw_log_lines + ["|move|p2a: Machop|Dynamic Punch|p1a: Gligar"])
+    assert tr.opp_model_weights["neural"] > w_before["neural"]
+    assert abs(sum(tr.opp_model_weights.values()) - 1.0) < 1e-6
+

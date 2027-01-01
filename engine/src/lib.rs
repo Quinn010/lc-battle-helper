@@ -8,13 +8,16 @@ mod vec_env;
 use battle::{Battle, Pokemon, N_ACTIONS};
 use damage::{calc_damage_rolls, calc_stat, DamageField};
 use dex::{Dex, HP};
-use encode::{encode_observation, heuristic_policy, heuristic_value, GLOBAL_DIM, N_IDS_PER_TOKEN, N_TOKENS, TOKEN_DIM};
+use encode::{
+    encode_observation, encode_observation_v2, heuristic_policy, heuristic_value, GLOBAL_DIM,
+    N_IDS_PER_TOKEN, N_TOKENS, PAIR_DIM, PAIR_LEN, TOKEN_DIM,
+};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 use std::sync::Arc;
-use vec_env::VecSelfPlayEnv;
+use vec_env::{StepBatchEx, VecSelfPlayEnv};
 
 #[inline]
 fn slice_as_bytes<T: Copy>(s: &[T]) -> &[u8] {
@@ -388,6 +391,18 @@ impl PyBattle {
         )
     }
 
+    #[pyo3(signature = (side, hidden=true, spread_uncertainty=None))]
+    fn encode_v2(&self, side: usize, hidden: bool, spread_uncertainty: Option<Vec<f32>>) -> (Vec<f32>, Vec<i32>, Vec<f32>, Vec<bool>, Vec<f32>) {
+        let obs = encode_observation_v2(&self.inner, side, &self.dex, spread_uncertainty.as_deref(), hidden);
+        (
+            obs.tokens.to_vec(),
+            obs.token_ids.to_vec(),
+            obs.global_feats.to_vec(),
+            obs.action_mask.to_vec(),
+            obs.pair_feats.to_vec(),
+        )
+    }
+
     fn active_bench_slots(&self, side: usize) -> Vec<(u8, usize, String)> {
         let mut out = Vec::new();
         for a in 4..9 {
@@ -401,8 +416,23 @@ impl PyBattle {
     }
 }
 
+#[inline]
+fn batch_ex_to_pybytes(
+    py: Python<'_>,
+    b: &StepBatchEx,
+) -> (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>) {
+    (
+        PyBytes::new(py, slice_as_bytes(&b.tokens)).unbind(),
+        PyBytes::new(py, slice_as_bytes(&b.token_ids)).unbind(),
+        PyBytes::new(py, slice_as_bytes(&b.global_feats)).unbind(),
+        PyBytes::new(py, slice_as_bytes(&b.action_masks)).unbind(),
+        PyBytes::new(py, slice_as_bytes(&b.pair_feats)).unbind(),
+    )
+}
+
 #[pyfunction(name = "evaluate_matrix")]
-#[pyo3(signature = (worlds, side, our_acts, their_acts, rollouts_per_world=2, seed=42, collect_obs=false))]
+#[pyo3(signature = (worlds, side, our_acts, their_acts, rollouts_per_world=2, seed=42, collect_obs=false, obs_version=1))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn py_evaluate_matrix(
     worlds: Vec<PyBattle>,
     side: usize,
@@ -411,10 +441,13 @@ fn py_evaluate_matrix(
     rollouts_per_world: usize,
     seed: u64,
     collect_obs: bool,
+    obs_version: u8,
 ) -> (Vec<f32>, Option<(Vec<f32>, Vec<i32>, Vec<f32>, Vec<bool>)>) {
     let dex = worlds[0].dex.clone();
     let raw_worlds: Vec<Battle> = worlds.into_iter().map(|w| w.inner).collect();
-    let res = search::evaluate_matrix(&raw_worlds, side, &our_acts, &their_acts, &dex, rollouts_per_world, seed, collect_obs);
+    let res = search::evaluate_matrix(
+        &raw_worlds, side, &our_acts, &their_acts, &dex, rollouts_per_world, seed, collect_obs, obs_version,
+    );
     if collect_obs {
         let n = res.leaf_obs.len();
         let mut tok = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
@@ -431,6 +464,82 @@ fn py_evaluate_matrix(
     } else {
         (res.values, None)
     }
+}
+
+#[pyfunction(name = "evaluate_matrix_ex")]
+#[pyo3(signature = (worlds, side, our_acts, their_acts, rollouts_per_world=2, seed=42, collect_obs=false, obs_version=2))]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn py_evaluate_matrix_ex(
+    py: Python<'_>,
+    worlds: Vec<PyBattle>,
+    side: usize,
+    our_acts: Vec<u8>,
+    their_acts: Vec<u8>,
+    rollouts_per_world: usize,
+    seed: u64,
+    collect_obs: bool,
+    obs_version: u8,
+) -> (
+    Vec<f32>,
+    Option<(Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>)>,
+) {
+    let dex = worlds[0].dex.clone();
+    let raw_worlds: Vec<Battle> = worlds.into_iter().map(|w| w.inner).collect();
+    let res = py.allow_threads(|| {
+        search::evaluate_matrix(
+            &raw_worlds, side, &our_acts, &their_acts, &dex, rollouts_per_world, seed, collect_obs, obs_version,
+        )
+    });
+    if collect_obs {
+        let n = res.leaf_obs.len();
+        let mut tok = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
+        let mut ids = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let mut gf = Vec::with_capacity(n * GLOBAL_DIM);
+        let mut am = Vec::with_capacity(n * N_ACTIONS);
+        let mut pf = if obs_version >= 2 { Vec::with_capacity(n * PAIR_LEN) } else { Vec::new() };
+        for o in res.leaf_obs {
+            tok.extend_from_slice(&o.tokens);
+            ids.extend_from_slice(&o.token_ids);
+            gf.extend_from_slice(&o.global_feats);
+            am.extend_from_slice(&o.action_mask);
+            if obs_version >= 2 {
+                pf.extend_from_slice(&o.pair_feats);
+            }
+        }
+        let bx = StepBatchEx {
+            tokens: tok,
+            token_ids: ids,
+            global_feats: gf,
+            action_masks: am,
+            pair_feats: pf,
+        };
+        (res.values, Some(batch_ex_to_pybytes(py, &bx)))
+    } else {
+        (res.values, None)
+    }
+}
+
+#[pyfunction(name = "rollout_crn_heuristic")]
+#[pyo3(signature = (worlds, side, our_acts, opp_probs, depth=8, n_futures=16, seed=42))]
+#[allow(clippy::too_many_arguments)]
+fn py_rollout_crn_heuristic(
+    py: Python<'_>,
+    worlds: Vec<PyBattle>,
+    side: usize,
+    our_acts: Vec<u8>,
+    opp_probs: Vec<f32>,
+    depth: usize,
+    n_futures: usize,
+    seed: u64,
+) -> Vec<f32> {
+    if worlds.is_empty() || our_acts.is_empty() {
+        return Vec::new();
+    }
+    let dex = worlds[0].dex.clone();
+    let raw_worlds: Vec<Battle> = worlds.into_iter().map(|w| w.inner).collect();
+    py.allow_threads(|| {
+        search::rollout_crn_heuristic(&raw_worlds, side, &our_acts, &opp_probs, depth, n_futures, seed, &dex)
+    })
 }
 
 #[pyclass(name = "VecSelfPlayEnv")]
@@ -546,6 +655,80 @@ impl PyVecSelfPlayEnv {
         )
     }
 
+    #[pyo3(signature = (side=0, hidden=true, obs_version=1))]
+    fn observe_bytes_ex(
+        &self,
+        py: Python<'_>,
+        side: usize,
+        hidden: bool,
+        obs_version: u8,
+    ) -> (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>) {
+        let b = py.allow_threads(|| self.inner.observe_side_ex(side, &self.dex, hidden, obs_version));
+        batch_ex_to_pybytes(py, &b)
+    }
+
+    #[pyo3(signature = (hidden=true, obs_v0=1, obs_v1=1))]
+    #[allow(clippy::type_complexity)]
+    fn observe_both_bytes_ex(
+        &self,
+        py: Python<'_>,
+        hidden: bool,
+        obs_v0: u8,
+        obs_v1: u8,
+    ) -> (
+        (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
+        (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
+    ) {
+        let (b0, b1) = py.allow_threads(|| {
+            let o0 = self.inner.observe_side_ex(0, &self.dex, hidden, obs_v0);
+            let o1 = self.inner.observe_side_ex(1, &self.dex, hidden, obs_v1);
+            (o0, o1)
+        });
+        (batch_ex_to_pybytes(py, &b0), batch_ex_to_pybytes(py, &b1))
+    }
+
+    #[pyo3(signature = (acts0, acts1, auto_reset=true, hidden=true, obs_v0=1, obs_v1=1))]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn step_and_observe_both_ex_bytes(
+        &mut self,
+        py: Python<'_>,
+        acts0: Vec<u8>,
+        acts1: Vec<u8>,
+        auto_reset: bool,
+        hidden: bool,
+        obs_v0: u8,
+        obs_v1: u8,
+    ) -> (
+        Vec<f32>,
+        Vec<f32>,
+        Vec<bool>,
+        usize,
+        Py<PyBytes>,
+        Py<PyBytes>,
+        (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
+        (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
+    ) {
+        let (rew, luck, done, fin, fhps, pact, b0, b1) = py.allow_threads(|| {
+            self.inner
+                .step_and_observe_both_ex(&acts0, &acts1, &self.dex, auto_reset, hidden, obs_v0, obs_v1)
+        });
+        (
+            rew,
+            luck,
+            done,
+            fin,
+            PyBytes::new(py, slice_as_bytes(&fhps)).unbind(),
+            PyBytes::new(py, slice_as_bytes(&pact)).unbind(),
+            batch_ex_to_pybytes(py, &b0),
+            batch_ex_to_pybytes(py, &b1),
+        )
+    }
+
+    #[pyo3(signature = (side=0, seed=42))]
+    fn search_actions(&self, py: Python<'_>, side: usize, seed: u64) -> Vec<u8> {
+        py.allow_threads(|| self.inner.search_actions(side, &self.dex, seed))
+    }
+
     #[staticmethod]
     #[pyo3(signature = (dex, teams, n_games=1000, seed=42))]
     fn bench_games(dex: &PyDex, teams: &Bound<'_, PyList>, n_games: usize, seed: u64) -> PyResult<usize> {
@@ -558,18 +741,91 @@ impl PyVecSelfPlayEnv {
     }
 }
 
+#[pyclass(name = "PlayoutBatch")]
+pub struct PyPlayoutBatch {
+    inner: search::PlayoutBatch,
+    dex: Arc<Dex>,
+}
+
+#[pymethods]
+impl PyPlayoutBatch {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        py: Python<'_>,
+        worlds: Vec<PyBattle>,
+        side: usize,
+        our_acts: Vec<u8>,
+        opp_acts_per_future: Vec<u8>,
+        future_world_indices: Vec<usize>,
+        future_seeds: Vec<u64>,
+    ) -> PyResult<Self> {
+        if worlds.is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err("worlds cannot be empty"));
+        }
+        let dex = worlds[0].dex.clone();
+        let raw_worlds: Vec<Battle> = worlds.into_iter().map(|w| w.inner).collect();
+        let inner = py.allow_threads(|| {
+            search::PlayoutBatch::new(
+                &raw_worlds,
+                side,
+                &our_acts,
+                &opp_acts_per_future,
+                &future_world_indices,
+                &future_seeds,
+                &dex,
+            )
+        });
+        Ok(Self { inner, dex })
+    }
+
+    fn active_indices(&self) -> Vec<usize> {
+        self.inner.active_indices()
+    }
+
+    #[pyo3(signature = (side, hidden=true, obs_version=1))]
+    #[allow(clippy::type_complexity)]
+    fn encode_active_bytes(
+        &self,
+        py: Python<'_>,
+        side: usize,
+        hidden: bool,
+        obs_version: u8,
+    ) -> (Vec<usize>, (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>)) {
+        let (idx, bx) = py.allow_threads(|| self.inner.encode_active_ex(side, &self.dex, hidden, obs_version));
+        (idx, batch_ex_to_pybytes(py, &bx))
+    }
+
+    fn heuristic_actions_active(&self, py: Python<'_>, side: usize) -> Vec<u8> {
+        py.allow_threads(|| self.inner.heuristic_actions_active(side, &self.dex))
+    }
+
+    fn step_active(&mut self, py: Python<'_>, acts0: Vec<u8>, acts1: Vec<u8>) -> usize {
+        py.allow_threads(|| self.inner.step_active(&acts0, &acts1, &self.dex))
+    }
+
+    fn values(&self) -> (Vec<f32>, Vec<bool>) {
+        self.inner.values(&self.dex)
+    }
+}
+
 #[pymodule]
 fn lc_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDex>()?;
     m.add_class::<PyBattle>()?;
     m.add_class::<PyVecSelfPlayEnv>()?;
+    m.add_class::<PyPlayoutBatch>()?;
     m.add_function(wrap_pyfunction!(py_calc_stat, m)?)?;
     m.add_function(wrap_pyfunction!(py_calc_damage_rolls, m)?)?;
     m.add_function(wrap_pyfunction!(py_evaluate_matrix, m)?)?;
+    m.add_function(wrap_pyfunction!(py_evaluate_matrix_ex, m)?)?;
+    m.add_function(wrap_pyfunction!(py_rollout_crn_heuristic, m)?)?;
     m.add("N_TOKENS", N_TOKENS)?;
     m.add("TOKEN_DIM", TOKEN_DIM)?;
     m.add("GLOBAL_DIM", GLOBAL_DIM)?;
     m.add("N_IDS_PER_TOKEN", N_IDS_PER_TOKEN)?;
     m.add("N_ACTIONS", N_ACTIONS)?;
+    m.add("PAIR_DIM", PAIR_DIM)?;
+    m.add("PAIR_LEN", PAIR_LEN)?;
     Ok(())
 }

@@ -6,12 +6,22 @@ pub const N_TOKENS: usize = 18;
 pub const TOKEN_DIM: usize = 64;
 pub const GLOBAL_DIM: usize = 48;
 pub const N_IDS_PER_TOKEN: usize = 6;
+pub const PAIR_DIM: usize = 4;
+pub const PAIR_LEN: usize = 36 * PAIR_DIM;
 
 pub struct EncodedObs {
     pub tokens: [f32; N_TOKENS * TOKEN_DIM],
     pub token_ids: [i32; N_TOKENS * N_IDS_PER_TOKEN],
     pub global_feats: [f32; GLOBAL_DIM],
     pub action_mask: [bool; N_ACTIONS],
+}
+
+pub struct EncodedObsV2 {
+    pub tokens: [f32; N_TOKENS * TOKEN_DIM],
+    pub token_ids: [i32; N_TOKENS * N_IDS_PER_TOKEN],
+    pub global_feats: [f32; GLOBAL_DIM],
+    pub action_mask: [bool; N_ACTIONS],
+    pub pair_feats: [f32; PAIR_LEN],
 }
 
 fn write_mon_token(
@@ -219,6 +229,324 @@ pub fn encode_observation(
         token_ids,
         global_feats,
         action_mask,
+    }
+}
+
+/// Canonical slot order matching `Side::bench_slot_for_action(4..9)`:
+/// index 0 = active mon, indices 1..6 = bench mons in ascending team-slot order.
+#[inline]
+pub fn canonical_slot_order(side: &crate::battle::Side) -> [usize; 6] {
+    let mut order = [0usize; 6];
+    order[0] = side.active;
+    let mut k = 1usize;
+    for i in 0..6 {
+        if i == side.active {
+            continue;
+        }
+        order[k] = i;
+        k += 1;
+    }
+    order
+}
+
+/// V2 observation encoder (ChangClef-inspired):
+/// - Tokens 0..6: our [active, bench0..bench4] in canonical switch-action order
+/// - Tokens 6..12: opp [active, bench0..bench4] in canonical switch-action order
+/// - Tokens 12..16: our active 4 moves with exact damage/KO vs active opp (indices 0..18)
+///   AND vs ALL 6 opposing mons (indices 18..42, 4 floats per opp token j, strictly 0 if hidden/fainted)
+/// - `pair_feats`: fast O(1) 6x6x4 pairwise matchup tensor for attention bias
+pub fn encode_observation_v2(
+    battle: &Battle,
+    side: usize,
+    dex: &Dex,
+    spread_uncertainty: Option<&[f32]>,
+    hidden: bool,
+) -> EncodedObsV2 {
+    let mut tokens = [0.0f32; N_TOKENS * TOKEN_DIM];
+    let mut token_ids = [0i32; N_TOKENS * N_IDS_PER_TOKEN];
+    let mut global_feats = [0.0f32; GLOBAL_DIM];
+    let mut pair_feats = [0.0f32; PAIR_LEN];
+
+    let opp = 1 - side;
+    let our_order = canonical_slot_order(&battle.sides[side]);
+    let opp_order = canonical_slot_order(&battle.sides[opp]);
+
+    for k in 0..6 {
+        let base = k * TOKEN_DIM;
+        let ib = k * N_IDS_PER_TOKEN;
+        write_mon_token(
+            &mut tokens[base..base + TOKEN_DIM],
+            &mut token_ids[ib..ib + N_IDS_PER_TOKEN],
+            &battle.sides[side].team[our_order[k]],
+            k == 0,
+            true,
+            dex,
+            false,
+        );
+        let obase = (6 + k) * TOKEN_DIM;
+        let oib = (6 + k) * N_IDS_PER_TOKEN;
+        write_mon_token(
+            &mut tokens[obase..obase + TOKEN_DIM],
+            &mut token_ids[oib..oib + N_IDS_PER_TOKEN],
+            &battle.sides[opp].team[opp_order[k]],
+            k == 0,
+            false,
+            dex,
+            hidden,
+        );
+    }
+
+    // Tokens 12..16: active 4 moves vs active opp (0..18) + vs ALL 6 opposing mons (18..42)
+    let my_mon = &battle.sides[side].team[our_order[0]];
+    let opp_mon = &battle.sides[opp].team[opp_order[0]];
+    let my_dm = my_mon.to_damage_mon(dex);
+    let opp_dm = opp_mon.to_damage_mon(dex);
+    let field = battle.damage_field(side, false, false);
+    let opp_maxhp = opp_mon.stats[HP].max(1) as f32;
+    let opp_curhp = opp_mon.cur_hp as f32;
+
+    // Precompute DamageMon for visible, non-fainted opposing slots once
+    let mut opp_dms: [Option<crate::damage::DamageMon>; 6] = [None, None, None, None, None, None];
+    for j in 0..6 {
+        let om = &battle.sides[opp].team[opp_order[j]];
+        let visible = !hidden || om.revealed;
+        if visible && !om.is_fainted() {
+            opp_dms[j] = Some(om.to_damage_mon(dex));
+        }
+    }
+
+    for m in 0..4 {
+        let base = (12 + m) * TOKEN_DIM;
+        let ib = (12 + m) * N_IDS_PER_TOKEN;
+        let mid = my_mon.moves[m];
+        token_ids[ib] = mid as i32;
+        if mid == 0 {
+            continue;
+        }
+        let mv = &dex.moves[mid as usize];
+        tokens[base] = 1.0;
+        tokens[base + 1] = (mv.base_power as f32) / 150.0;
+        tokens[base + 2] = if mv.accuracy == 0 { 1.0 } else { (mv.accuracy as f32) / 100.0 };
+        tokens[base + 3] = (mv.priority as f32) / 6.0;
+        tokens[base + 4] = (my_mon.pp[m] as f32) / (my_mon.max_pp[m].max(1) as f32);
+        tokens[base + 5] = match mv.category {
+            Category::Physical => 1.0,
+            Category::Special => 0.5,
+            Category::Status => 0.0,
+        };
+        if mv.category != Category::Status && !opp_mon.is_fainted() {
+            let rolls = calc_damage_rolls(dex, &my_dm, &opp_dm, mid, &field);
+            let min_d = rolls[0] as f32;
+            let max_d = rolls[15] as f32;
+            let avg_d = rolls.iter().map(|&x| x as f32).sum::<f32>() / 16.0;
+            let ko_cnt = rolls.iter().filter(|&&x| x as f32 >= opp_curhp).count() as f32 / 16.0;
+            tokens[base + 6] = (min_d / opp_maxhp).min(2.0);
+            tokens[base + 7] = (avg_d / opp_maxhp).min(2.0);
+            tokens[base + 8] = (max_d / opp_maxhp).min(2.0);
+            tokens[base + 9] = ko_cnt;
+            tokens[base + 10] = dex.type_eff(mv.move_type, opp_mon.types).min(4.0) / 4.0;
+        }
+        tokens[base + 11] = if mv.self_switch { 1.0 } else { 0.0 };
+        tokens[base + 12] = if mv.drain_den > 0 { 1.0 } else { 0.0 };
+        tokens[base + 13] = if mv.recoil_den > 0 { 1.0 } else { 0.0 };
+        tokens[base + 14] = if mv.key == "knockoff" { 1.0 } else { 0.0 };
+        tokens[base + 15] = if mv.key == "rapidspin" || mv.key == "defog" { 1.0 } else { 0.0 };
+        tokens[base + 16] = if mv.key == "pursuit" { 1.0 } else { 0.0 };
+        tokens[base + 17] = if mv.key == "fakeout" && my_mon.first_turn { 1.0 } else { 0.0 };
+
+        // Active move vs ALL 6 opposing mons (indices 18..42, strictly 0 if hidden or fainted)
+        for j in 0..6 {
+            let Some(ref odm) = opp_dms[j] else { continue; };
+            let om = &battle.sides[opp].team[opp_order[j]];
+            let obase = base + 18 + j * 4;
+            tokens[obase + 3] = 1.0; // alive & visible
+            if mv.category != Category::Status {
+                let rolls = calc_damage_rolls(dex, &my_dm, odm, mid, &field);
+                let avg_d = rolls.iter().map(|&x| x as f32).sum::<f32>() / 16.0;
+                let om_maxhp = om.stats[HP].max(1) as f32;
+                let om_curhp = om.cur_hp as f32;
+                let ko_cnt = rolls.iter().filter(|&&x| x as f32 >= om_curhp).count() as f32 / 16.0;
+                tokens[obase] = (avg_d / om_maxhp).min(2.0);
+                tokens[obase + 1] = ko_cnt;
+                tokens[obase + 2] = dex.type_eff(mv.move_type, om.types).min(4.0) / 4.0;
+            }
+        }
+    }
+
+    // Fast O(1) 6x6x4 pairwise matchup table
+    for i in 0..6 {
+        let mi = &battle.sides[side].team[our_order[i]];
+        if mi.is_fainted() {
+            continue;
+        }
+        let mut spe_i = mi.stats[SPE] as f32;
+        if mi.status == 2 {
+            spe_i *= 0.5;
+        }
+        if (dex.item_flag(mi.item_id) & 8) != 0 {
+            spe_i *= 1.5;
+        }
+        for j in 0..6 {
+            let mj = &battle.sides[opp].team[opp_order[j]];
+            if mj.is_fainted() || (hidden && !mj.revealed) {
+                continue;
+            }
+            let pbase = (i * 6 + j) * PAIR_DIM;
+
+            // f0: best type effectiveness (our -> opp), f1: analytical STAB/stat-ratio threat
+            let mut best_eff = 0.0f32;
+            let mut best_threat = 0.0f32;
+            for m in 0..4 {
+                let mid = mi.moves[m];
+                if mid == 0 {
+                    continue;
+                }
+                let mv = &dex.moves[mid as usize];
+                if mv.category == Category::Status {
+                    continue;
+                }
+                let eff = dex.type_eff(mv.move_type, mj.types);
+                if eff > best_eff {
+                    best_eff = eff;
+                }
+                let stab = if mi.types[0] == mv.move_type || mi.types[1] == mv.move_type { 1.5 } else { 1.0 };
+                let (off_s, def_s) = if mv.category == Category::Physical {
+                    (mi.stats[ATK] as f32, mj.stats[DEF].max(1) as f32)
+                } else {
+                    (mi.stats[SPA] as f32, mj.stats[SPD].max(1) as f32)
+                };
+                let threat = ((mv.base_power as f32) / 120.0) * stab * eff * (off_s / def_s);
+                if threat > best_threat {
+                    best_threat = threat;
+                }
+            }
+            pair_feats[pbase] = best_eff.min(4.0) / 4.0;
+            pair_feats[pbase + 1] = best_threat.clamp(0.0, 2.0) / 2.0;
+
+            // f2: speed differential (apply Scarf only if revealed or unhidden)
+            let mut spe_j = mj.stats[SPE] as f32;
+            if mj.status == 2 {
+                spe_j *= 0.5;
+            }
+            if (!hidden || mj.item_revealed) && (dex.item_flag(mj.item_id) & 8) != 0 {
+                spe_j *= 1.5;
+            }
+            pair_feats[pbase + 2] = (spe_i - spe_j).clamp(-20.0, 20.0) / 20.0;
+
+            // f3: incoming threat (opp -> our) from revealed non-Status moves or STAB types
+            let mut best_in = 0.0f32;
+            let mut any_rev_atk = false;
+            for m in 0..4 {
+                let mid = mj.moves[m];
+                if mid == 0 || (hidden && !mj.revealed_moves[m]) {
+                    continue;
+                }
+                let mv = &dex.moves[mid as usize];
+                if mv.category == Category::Status {
+                    continue;
+                }
+                any_rev_atk = true;
+                let eff = dex.type_eff(mv.move_type, mi.types);
+                if eff > best_in {
+                    best_in = eff;
+                }
+            }
+            if !any_rev_atk {
+                for &t in &mj.types {
+                    if t != 255 {
+                        let eff = dex.type_eff(t, mi.types);
+                        if eff > best_in {
+                            best_in = eff;
+                        }
+                    }
+                }
+            }
+            pair_feats[pbase + 3] = best_in.min(4.0) / 4.0;
+        }
+    }
+
+    // Token 17: Opponent inferred spread/item/speed uncertainty vector
+    if let Some(unc) = spread_uncertainty {
+        let base = 17 * TOKEN_DIM;
+        for (i, &v) in unc.iter().take(TOKEN_DIM).enumerate() {
+            tokens[base + i] = v;
+        }
+    }
+
+    // Global features (identical to v1)
+    let s0 = &battle.sides[side];
+    let s1 = &battle.sides[opp];
+    global_feats[0] = (battle.gen as f32) / 9.0;
+    global_feats[1] = (battle.turn as f32).min(100.0) / 100.0;
+    if battle.weather > 0 && battle.weather <= 4 {
+        global_feats[1 + battle.weather as usize] = 1.0;
+    }
+    global_feats[6] = (battle.weather_turns.min(8) as f32) / 8.0;
+    if battle.terrain > 0 && battle.terrain <= 4 {
+        global_feats[6 + battle.terrain as usize] = 1.0;
+    }
+    global_feats[11] = (battle.terrain_turns.min(8) as f32) / 8.0;
+    global_feats[12] = (battle.trick_room_turns.min(5) as f32) / 5.0;
+    global_feats[13] = if s0.stealth_rock { 1.0 } else { 0.0 };
+    global_feats[14] = (s0.spikes as f32) / 3.0;
+    global_feats[15] = (s0.toxic_spikes as f32) / 2.0;
+    global_feats[16] = if s0.sticky_web { 1.0 } else { 0.0 };
+    global_feats[17] = (s0.reflect_turns.min(8) as f32) / 8.0;
+    global_feats[18] = (s0.light_screen_turns.min(8) as f32) / 8.0;
+    global_feats[19] = (s0.aurora_veil_turns.min(8) as f32) / 8.0;
+    global_feats[20] = (s0.tailwind_turns.min(4) as f32) / 4.0;
+    global_feats[21] = if s1.stealth_rock { 1.0 } else { 0.0 };
+    global_feats[22] = (s1.spikes as f32) / 3.0;
+    global_feats[23] = (s1.toxic_spikes as f32) / 2.0;
+    global_feats[24] = if s1.sticky_web { 1.0 } else { 0.0 };
+    global_feats[25] = (s1.reflect_turns.min(8) as f32) / 8.0;
+    global_feats[26] = (s1.light_screen_turns.min(8) as f32) / 8.0;
+    global_feats[27] = (s1.aurora_veil_turns.min(8) as f32) / 8.0;
+    global_feats[28] = (s1.tailwind_turns.min(4) as f32) / 4.0;
+    let my_spe = battle.effective_speed(side, dex) as f32;
+    let op_spe = battle.effective_speed(opp, dex) as f32;
+    global_feats[29] = (my_spe - op_spe).clamp(-20.0, 20.0) / 20.0;
+    global_feats[30] = if my_spe > op_spe { 1.0 } else if my_spe < op_spe { -1.0 } else { 0.0 };
+    global_feats[31] = (s0.alive_count() as f32) / 6.0;
+    global_feats[32] = (s1.alive_count() as f32) / 6.0;
+    global_feats[33] = if battle.need_switch[side] { 1.0 } else { 0.0 };
+    global_feats[34] = if s0.z_used { 1.0 } else { 0.0 };
+    global_feats[35] = if s1.z_used { 1.0 } else { 0.0 };
+
+    let t16 = 16 * TOKEN_DIM;
+    tokens[t16..t16 + GLOBAL_DIM].copy_from_slice(&global_feats);
+
+    let action_mask = battle.legal_action_mask(side, dex);
+    EncodedObsV2 {
+        tokens,
+        token_ids,
+        global_feats,
+        action_mask,
+        pair_feats,
+    }
+}
+
+/// Dispatch observation encoding by `obs_version` (1 = legacy v1 with zero pair_feats, 2 = v2).
+#[inline]
+pub fn encode_obs_any(
+    battle: &Battle,
+    side: usize,
+    dex: &Dex,
+    spread_uncertainty: Option<&[f32]>,
+    hidden: bool,
+    obs_version: u8,
+) -> EncodedObsV2 {
+    if obs_version >= 2 {
+        encode_observation_v2(battle, side, dex, spread_uncertainty, hidden)
+    } else {
+        let o = encode_observation(battle, side, dex, spread_uncertainty, hidden);
+        EncodedObsV2 {
+            tokens: o.tokens,
+            token_ids: o.token_ids,
+            global_feats: o.global_feats,
+            action_mask: o.action_mask,
+            pair_feats: [0.0f32; PAIR_LEN],
+        }
     }
 }
 

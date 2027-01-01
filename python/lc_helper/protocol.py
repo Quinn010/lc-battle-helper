@@ -107,6 +107,46 @@ class BattleStateTracker:
         self._last_move_crit: bool = False
         self._last_hp_before: dict[str, tuple[int, int, bool]] = {}
 
+        # Online-weighted opponent model mixture (ChangClef #opponents)
+        self.opp_model_weights: dict[str, float] = {
+            "neural": 0.50,
+            "heuristic": 0.35,
+            "greedy": 0.15,
+        }
+        self._pending_opp_preds: dict[str, dict[str, float]] | None = None
+
+    def record_opp_predictions(self, preds_by_model: dict[str, dict[str, float]]) -> None:
+        """Cache per-model predicted opponent action probabilities for next-turn Bayesian update."""
+        self._pending_opp_preds = preds_by_model
+
+    def _update_opp_model_weights(self, action_key: str) -> None:
+        if not self._pending_opp_preds:
+            return
+        preds = self._pending_opp_preds
+        key = to_id(action_key)
+        new_w: dict[str, float] = {}
+        for name, w in self.opp_model_weights.items():
+            p = float(preds.get(name, {}).get(key, 0.0))
+            new_w[name] = w * max(p, 0.05)
+        tot = sum(new_w.values())
+        if tot > 0:
+            for name in new_w:
+                new_w[name] /= tot
+            # Floor on neural model so we never abandon it entirely
+            if new_w.get("neural", 0.0) < 0.15:
+                deficit = 0.15 - new_w["neural"]
+                new_w["neural"] = 0.15
+                others = [k for k in new_w if k != "neural"]
+                o_sum = sum(new_w[k] for k in others)
+                if o_sum > 0:
+                    for k in others:
+                        new_w[k] = max(0.01, new_w[k] - deficit * (new_w[k] / o_sum))
+                tot2 = sum(new_w.values())
+                for k in new_w:
+                    new_w[k] /= tot2
+            self.opp_model_weights = new_w
+        self._pending_opp_preds = None
+
     def sync_log(self, log_lines: list[str]) -> None:
         """Incrementally parse new protocol lines (or reset if log shrank/changed)."""
         if len(log_lines) < self.last_log_count:
@@ -358,6 +398,8 @@ class BattleStateTracker:
             mon.revealed = True
             self.active_species[side] = sp
             if side == self.opp_side:
+                if old_sp and old_sp in self.sides[side] and not self.sides[side][old_sp].fainted:
+                    self._update_opp_model_weights(f"switch{sp}")
                 self.belief.ensure(sp)
 
         elif cmd == "move" and len(parts) >= 4:
@@ -380,6 +422,7 @@ class BattleStateTracker:
             if mv_name and to_id(mv_name) not in {to_id(m) for m in mon.moves}:
                 mon.moves.append(mv_name)
             if side == self.opp_side:
+                self._update_opp_model_weights(mv_name)
                 self.belief.ensure(mon.species).observe_move(mv_name)
             # Snapshot defender HP before damage line
             def_side = "p2" if side == "p1" else "p1"

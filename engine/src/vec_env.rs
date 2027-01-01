@@ -1,6 +1,9 @@
 use crate::battle::{Battle, N_ACTIONS};
-use crate::dex::Dex;
-use crate::encode::{encode_observation, heuristic_policy, GLOBAL_DIM, N_IDS_PER_TOKEN, N_TOKENS, TOKEN_DIM};
+use crate::dex::{Dex, HP};
+use crate::encode::{
+    encode_obs_any, encode_observation, heuristic_policy, heuristic_value, GLOBAL_DIM,
+    N_IDS_PER_TOKEN, N_TOKENS, PAIR_LEN, TOKEN_DIM,
+};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -16,6 +19,14 @@ pub struct StepBatch {
     pub dones: Vec<bool>,         // [N]
     pub winners: Vec<i8>,         // [N] (-1=ongoing, 0, 1, 2=tie)
     pub turns: Vec<u16>,          // [N]
+}
+
+pub struct StepBatchEx {
+    pub tokens: Vec<f32>,         // [N, 18, 64]
+    pub token_ids: Vec<i32>,      // [N, 18, 6]
+    pub global_feats: Vec<f32>,   // [N, 48]
+    pub action_masks: Vec<bool>,  // [N, 14]
+    pub pair_feats: Vec<f32>,     // [N, 144]
 }
 
 pub struct VecSelfPlayEnv {
@@ -224,6 +235,288 @@ impl VecSelfPlayEnv {
             turns: Vec::new(),
         };
         (rewards, lucks, dones, finished, b0, b1)
+    }
+
+    /// Observe `side` using `obs_version` (1 or 2) with optional pairwise features.
+    pub fn observe_side_ex(&self, side: usize, dex: &Dex, hidden: bool, obs_version: u8) -> StepBatchEx {
+        let obs_vec: Vec<_> = self
+            .battles
+            .par_iter()
+            .map(|b| encode_obs_any(b, side, dex, None, hidden, obs_version))
+            .collect();
+        let n = self.n_envs;
+        let mut tokens = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
+        let mut token_ids = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let mut global_feats = Vec::with_capacity(n * GLOBAL_DIM);
+        let mut action_masks = Vec::with_capacity(n * N_ACTIONS);
+        let mut pair_feats = if obs_version >= 2 {
+            Vec::with_capacity(n * PAIR_LEN)
+        } else {
+            Vec::new()
+        };
+        for o in obs_vec {
+            tokens.extend_from_slice(&o.tokens);
+            token_ids.extend_from_slice(&o.token_ids);
+            global_feats.extend_from_slice(&o.global_feats);
+            action_masks.extend_from_slice(&o.action_mask);
+            if obs_version >= 2 {
+                pair_feats.extend_from_slice(&o.pair_feats);
+            }
+        }
+        StepBatchEx {
+            tokens,
+            token_ids,
+            global_feats,
+            action_masks,
+            pair_feats,
+        }
+    }
+
+    /// Fused step + dual-side encode supporting mixed `obs_v0`/`obs_v1` (e.g. v2 student vs v1 teacher)
+    /// plus exact terminal final HP fractions [N*12] and pre-step active slots [N*2] for `aux_fate`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn step_and_observe_both_ex(
+        &mut self,
+        acts0: &[u8],
+        acts1: &[u8],
+        dex: &Dex,
+        auto_reset: bool,
+        hidden: bool,
+        obs_v0: u8,
+        obs_v1: u8,
+    ) -> (Vec<f32>, Vec<f32>, Vec<bool>, usize, Vec<f32>, Vec<u8>, StepBatchEx, StepBatchEx) {
+        let pool = &self.pool;
+        let gen = self.battles.first().map(|b| b.gen).unwrap_or(4);
+        let n = self.n_envs;
+
+        let results: Vec<(
+            f32,
+            f32,
+            bool,
+            [f32; 12],
+            [u8; 2],
+            crate::encode::EncodedObsV2,
+            crate::encode::EncodedObsV2,
+        )> = self
+            .battles
+            .par_iter_mut()
+            .zip(self.rng_seeds.par_iter_mut())
+            .enumerate()
+            .map(|(i, (b, seed))| {
+                let pre_active = [b.sides[0].active as u8, b.sides[1].active as u8];
+                let mut rng = SmallRng::seed_from_u64(*seed);
+                let (done, win_opt, luck_p0) = b.step(acts0[i], acts1[i], dex, &mut rng);
+                let reward_p0 = match win_opt {
+                    Some(0) => 1.0,
+                    Some(1) => -1.0,
+                    _ => 0.0,
+                };
+                let mut fhp = [0.0f32; 12];
+                if done {
+                    for s in 0..2 {
+                        for k in 0..6 {
+                            let m = &b.sides[s].team[k];
+                            let mx = m.stats[HP].max(1) as f32;
+                            fhp[s * 6 + k] = (m.cur_hp as f32 / mx).clamp(0.0, 1.0);
+                        }
+                    }
+                    if auto_reset {
+                        let i0 = rng.gen_range(0..pool.len());
+                        let i1 = rng.gen_range(0..pool.len());
+                        *b = Battle::new(gen, pool[i0].clone(), pool[i1].clone());
+                    }
+                }
+                *seed = rng.gen();
+                let o0 = encode_obs_any(b, 0, dex, None, hidden, obs_v0);
+                let o1 = encode_obs_any(b, 1, dex, None, hidden, obs_v1);
+                (reward_p0, luck_p0, done, fhp, pre_active, o0, o1)
+            })
+            .collect();
+
+        let mut rewards = Vec::with_capacity(n);
+        let mut lucks = Vec::with_capacity(n);
+        let mut dones = Vec::with_capacity(n);
+        let mut final_hps = Vec::with_capacity(n * 12);
+        let mut pre_actives = Vec::with_capacity(n * 2);
+        let mut finished = 0usize;
+
+        let mut tok0 = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
+        let mut id0 = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let mut gf0 = Vec::with_capacity(n * GLOBAL_DIM);
+        let mut m0 = Vec::with_capacity(n * N_ACTIONS);
+        let mut p0 = if obs_v0 >= 2 { Vec::with_capacity(n * PAIR_LEN) } else { Vec::new() };
+
+        let mut tok1 = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
+        let mut id1 = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let mut gf1 = Vec::with_capacity(n * GLOBAL_DIM);
+        let mut m1 = Vec::with_capacity(n * N_ACTIONS);
+        let mut p1 = if obs_v1 >= 2 { Vec::with_capacity(n * PAIR_LEN) } else { Vec::new() };
+
+        for (r, l, d, fhp, pa, o0, o1) in results {
+            rewards.push(r);
+            lucks.push(l);
+            dones.push(d);
+            if d {
+                finished += 1;
+            }
+            final_hps.extend_from_slice(&fhp);
+            pre_actives.extend_from_slice(&pa);
+            tok0.extend_from_slice(&o0.tokens);
+            id0.extend_from_slice(&o0.token_ids);
+            gf0.extend_from_slice(&o0.global_feats);
+            m0.extend_from_slice(&o0.action_mask);
+            if obs_v0 >= 2 {
+                p0.extend_from_slice(&o0.pair_feats);
+            }
+            tok1.extend_from_slice(&o1.tokens);
+            id1.extend_from_slice(&o1.token_ids);
+            gf1.extend_from_slice(&o1.global_feats);
+            m1.extend_from_slice(&o1.action_mask);
+            if obs_v1 >= 2 {
+                p1.extend_from_slice(&o1.pair_feats);
+            }
+        }
+
+        let b0 = StepBatchEx {
+            tokens: tok0,
+            token_ids: id0,
+            global_feats: gf0,
+            action_masks: m0,
+            pair_feats: p0,
+        };
+        let b1 = StepBatchEx {
+            tokens: tok1,
+            token_ids: id1,
+            global_feats: gf1,
+            action_masks: m1,
+            pair_feats: p1,
+        };
+        (rewards, lucks, dones, finished, final_hps, pre_actives, b0, b1)
+    }
+
+    /// Fast 1-ply Rust Regret-Matching Search benchmark opponent (Foul-Play-style lookahead).
+    pub fn search_actions(&self, side: usize, dex: &Dex, seed: u64) -> Vec<u8> {
+        let opp = 1 - side;
+        self.battles
+            .par_iter()
+            .zip(self.rng_seeds.par_iter())
+            .enumerate()
+            .map(|(idx, (b, &sd))| {
+                let our_acts = b.legal_actions(side, dex);
+                if our_acts.is_empty() {
+                    return 13u8;
+                }
+                if our_acts.len() == 1 {
+                    return our_acts[0];
+                }
+                let mut opp_acts = b.legal_actions(opp, dex);
+                if opp_acts.is_empty() {
+                    opp_acts.push(13);
+                }
+                let opp_probs = heuristic_policy(b, opp, dex);
+                opp_acts.sort_by(|&a, &c| {
+                    opp_probs[c as usize]
+                        .partial_cmp(&opp_probs[a as usize])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+                opp_acts.truncate(5);
+
+                let n_o = our_acts.len();
+                let n_t = opp_acts.len();
+                let mut mat = vec![0.5f32; n_o * n_t];
+                let base_seed = seed.wrapping_add(sd.wrapping_mul(31)).wrapping_add(idx as u64 * 10007);
+
+                for (oi, &a_our) in our_acts.iter().enumerate() {
+                    for (ti, &a_opp) in opp_acts.iter().enumerate() {
+                        let mut b2 = b.clone();
+                        let mut rng = SmallRng::seed_from_u64(
+                            base_seed.wrapping_add((oi * 17 + ti * 3) as u64),
+                        );
+                        let (a0, a1) = if side == 0 { (a_our, a_opp) } else { (a_opp, a_our) };
+                        let (done, _, _) = b2.step(a0, a1, dex, &mut rng);
+                        if !done && (b2.need_switch[0] || b2.need_switch[1]) {
+                            let s0 = if b2.need_switch[0] {
+                                crate::search::best_replacement_pub(&b2, 0, dex)
+                            } else {
+                                13
+                            };
+                            let s1 = if b2.need_switch[1] {
+                                crate::search::best_replacement_pub(&b2, 1, dex)
+                            } else {
+                                13
+                            };
+                            b2.step(s0, s1, dex, &mut rng);
+                        }
+                        mat[oi * n_t + ti] = heuristic_value(&b2, side, dex);
+                    }
+                }
+
+                // Inline 20-iter Regret Matching
+                let mut r_regret = vec![0.0f32; n_o];
+                let mut c_regret = vec![0.0f32; n_t];
+                let mut r_sum = vec![0.0f32; n_o];
+                let mut r_strat = vec![0.0f32; n_o];
+                let mut c_strat = vec![0.0f32; n_t];
+                let mut row_ev = vec![0.0f32; n_o];
+                let mut col_ev = vec![0.0f32; n_t];
+
+                for _ in 0..20 {
+                    let r_pos: f32 = r_regret.iter().map(|&x| x.max(0.0)).sum();
+                    if r_pos > 0.0 {
+                        for i in 0..n_o {
+                            r_strat[i] = r_regret[i].max(0.0) / r_pos;
+                        }
+                    } else {
+                        r_strat.fill(1.0 / n_o as f32);
+                    }
+                    let c_pos: f32 = c_regret.iter().map(|&x| x.max(0.0)).sum();
+                    if c_pos > 0.0 {
+                        for j in 0..n_t {
+                            c_strat[j] = c_regret[j].max(0.0) / c_pos;
+                        }
+                    } else {
+                        c_strat.fill(1.0 / n_t as f32);
+                    }
+                    for i in 0..n_o {
+                        r_sum[i] += r_strat[i];
+                    }
+                    for i in 0..n_o {
+                        let mut acc = 0.0f32;
+                        for j in 0..n_t {
+                            acc += mat[i * n_t + j] * c_strat[j];
+                        }
+                        row_ev[i] = acc;
+                    }
+                    for j in 0..n_t {
+                        let mut acc = 0.0f32;
+                        for i in 0..n_o {
+                            acc += r_strat[i] * mat[i * n_t + j];
+                        }
+                        col_ev[j] = acc;
+                    }
+                    let mut val = 0.0f32;
+                    for i in 0..n_o {
+                        val += r_strat[i] * row_ev[i];
+                    }
+                    for i in 0..n_o {
+                        r_regret[i] += row_ev[i] - val;
+                    }
+                    for j in 0..n_t {
+                        c_regret[j] += val - col_ev[j];
+                    }
+                }
+
+                let mut best_i = 0usize;
+                let mut best_w = -1.0f32;
+                for (i, &w) in r_sum.iter().enumerate() {
+                    if w > best_w {
+                        best_w = w;
+                        best_i = i;
+                    }
+                }
+                our_acts[best_i]
+            })
+            .collect()
     }
 
     /// Run `n_games` full random/heuristic playouts in parallel for throughput benchmarking.

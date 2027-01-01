@@ -165,6 +165,127 @@ def compute_damage_matrix(tracker: BattleStateTracker) -> dict[str, Any]:
     }
 
 
+def _sample_action_idx(rng: random.Random, probs: np.ndarray, legal: list[int]) -> int:
+    if not legal:
+        return 13
+    weights = [max(0.0, float(probs[a])) for a in legal]
+    tot = sum(weights)
+    if tot <= 0.0:
+        return rng.choice(legal)
+    r = rng.random() * tot
+    for a, w in zip(legal, weights):
+        r -= w
+        if r <= 0.0:
+            return a
+    return legal[-1]
+
+
+def _build_opp_mixture(
+    tracker: BattleStateTracker,
+    w0: lc_sim.Battle,
+    opp_idx: int,
+    neural_opp_prior: np.ndarray,
+    their_acts: list[int],
+    col_strat: np.ndarray,
+) -> tuple[np.ndarray, dict[str, dict[str, float]]]:
+    """Blend neural, heuristic, and greedy opponent priors using online-tracked weights."""
+    n_act = lc_sim.N_ACTIONS
+    h_prior = np.asarray(w0.heuristic_policy(opp_idx), dtype=np.float64)
+    g_prior = np.zeros(n_act, dtype=np.float64)
+    opp_legal = w0.legal_actions(opp_idx)
+    if opp_legal:
+        best_h = max(opp_legal, key=lambda a: float(h_prior[a]))
+        g_prior[best_h] = 0.70
+        rem = 0.30 / max(len(opp_legal), 1)
+        for a in opp_legal:
+            g_prior[a] += rem
+
+    c_full = np.zeros(n_act, dtype=np.float64)
+    for j, a in enumerate(their_acts):
+        c_full[a] = float(col_strat[j])
+
+    wts = tracker.opp_model_weights
+    mix = (
+        float(wts.get("neural", 0.5)) * neural_opp_prior
+        + float(wts.get("heuristic", 0.35)) * h_prior
+        + float(wts.get("greedy", 0.15)) * g_prior
+    )
+    # Light blend with 1-ply equilibrium column strategy
+    mix = 0.75 * mix + 0.25 * c_full
+    s = float(mix.sum())
+    if s > 0.0:
+        mix /= s
+
+    # Build action-keyed dicts for online next-turn Bayesian update
+    op_sp = tracker.active_species.get(tracker.opp_side, "")
+    op_moves = tracker.belief.ensure(op_sp).best_spec().get("moves", []) if op_sp else []
+
+    def _key_for(act: int) -> str:
+        if act < 4 and act < len(op_moves):
+            return op_moves[act].lower().replace(" ", "").replace("-", "")
+        if 4 <= act < 9:
+            for a, _slot, name in w0.active_bench_slots(opp_idx):
+                if a == act:
+                    return f"switch{name.lower().replace(' ', '').replace('-', '')}"
+        return f"act{act}"
+
+    preds_by_model = {
+        "neural": {_key_for(a): float(neural_opp_prior[a]) for a in opp_legal},
+        "heuristic": {_key_for(a): float(h_prior[a]) for a in opp_legal},
+        "greedy": {_key_for(a): float(g_prior[a]) for a in opp_legal},
+    }
+    return mix, preds_by_model
+
+
+def _neural_crn_playouts(
+    ev: Evaluator,
+    worlds: list[lc_sim.Battle],
+    my_idx: int,
+    cand_acts: list[int],
+    opp_mix: np.ndarray,
+    depth: int,
+    n_futures: int,
+    seed: int,
+) -> dict[int, float]:
+    """Run batched CRN multi-turn play-outs using a NeuralEvaluator (one batch per ply)."""
+    rng = random.Random(seed)
+    opp_idx = 1 - my_idx
+    n_w = len(worlds)
+    f_world_idx = [f % n_w for f in range(n_futures)]
+    f_opp_act = [_sample_action_idx(rng, opp_mix, worlds[f % n_w].legal_actions(opp_idx)) for f in range(n_futures)]
+    f_seeds = [rng.getrandbits(63) for _ in range(n_futures)]
+
+    batch = lc_sim.PlayoutBatch(worlds, my_idx, cand_acts, f_opp_act, f_world_idx, f_seeds)
+    obs_v = int(getattr(ev, "obs_version", 1))
+
+    for _ply in range(max(0, depth - 1)):
+        active_idx, raw_me = batch.encode_active_bytes(my_idx, hidden=True, obs_version=obs_v)
+        n_act = len(active_idx)
+        if n_act == 0:
+            break
+        _, raw_op = batch.encode_active_bytes(opp_idx, hidden=True, obs_version=obs_v)
+        pi_me, _, _ = ev.evaluate_batch_bytes(raw_me, n_act)  # type: ignore[attr-defined]
+        pi_op, _, _ = ev.evaluate_batch_bytes(raw_op, n_act)  # type: ignore[attr-defined]
+        a_me = pi_me.argmax(axis=-1).astype(np.uint8).tolist()
+        a_op = pi_op.argmax(axis=-1).astype(np.uint8).tolist()
+        a0, a1 = (a_me, a_op) if my_idx == 0 else (a_op, a_me)
+        remaining = batch.step_active(a0, a1)
+        if remaining == 0:
+            break
+
+    base_vals, is_done = batch.values()
+    vals = np.asarray(base_vals, dtype=np.float64)
+    active_idx, raw_leaf = batch.encode_active_bytes(my_idx, hidden=True, obs_version=obs_v)
+    if active_idx:
+        _, _, nn_vals = ev.evaluate_batch_bytes(raw_leaf, len(active_idx))  # type: ignore[attr-defined]
+        for pos, slot_i in enumerate(active_idx):
+            if not is_done[slot_i]:
+                vals[slot_i] = float(nn_vals[pos])
+
+    vals_2d = vals.reshape(len(cand_acts), n_futures)
+    return {act: float(vals_2d[k].mean()) for k, act in enumerate(cand_acts)}
+
+
 def analyze_position(
     tracker: BattleStateTracker,
     n_worlds: int = 8,
@@ -172,12 +293,16 @@ def analyze_position(
     seed: int = 42,
     evaluator: Evaluator | None = None,
     deepen: bool = True,
+    playout_depth: int = 8,
+    playout_futures: int = 16,
 ) -> dict[str, Any]:
-    """Run full simultaneous-move LC analysis for the current tracked position."""
+    """Run simultaneous-move 1-ply equilibrium search + batched CRN multi-turn play-outs."""
     t0 = time.perf_counter()
     ev = evaluator or get_evaluator(tracker.fmt)
     rng = random.Random(seed)
     my_idx = 0 if tracker.my_side == "p1" else 1
+    opp_idx = 1 - my_idx
+    obs_v = int(getattr(ev, "obs_version", 1))
 
     worlds = [tracker.build_world_battle(rng) for _ in range(max(1, n_worlds))]
     w0 = worlds[0]
@@ -189,13 +314,13 @@ def analyze_position(
     unc_vec = tracker.belief.ensure(op_sp).to_uncertainty_vector() if op_sp else None
 
     our_acts = w0.legal_actions(my_idx)
-    their_acts = w0.legal_actions(1 - my_idx)
+    their_acts = w0.legal_actions(opp_idx)
     if not our_acts:
         our_acts = [13]
     if not their_acts:
         their_acts = [13]
 
-    # Prune opponent replies to top 8 by root evaluator prior
+    # Step 1: 1-ply parallel Rust matrix evaluation + Regret Matching (Nash & maximin safety)
     our_prior, root_val, opp_prior = ev.evaluate_root(w0, my_idx, uncertainty=unc_vec)
     their_acts = sorted(their_acts, key=lambda a: float(opp_prior[a]), reverse=True)[:8]
 
@@ -214,73 +339,116 @@ def analyze_position(
         return action_label(w0, side_idx, act)
 
     collect_obs = (ev.mode == "neural")
-    raw_vals, leaf_obs = lc_sim.evaluate_matrix(
-        worlds, my_idx, our_acts, their_acts,
-        rollouts_per_world=rollouts_per_world,
-        seed=seed,
-        collect_obs=collect_obs,
-    )
-    if collect_obs and leaf_obs is not None:
-        tok, ids, gf, am = leaf_obs
-        nn_vals = ev.evaluate_leaves(tok, ids, gf, am, raw_vals)
-        # Reshape [n_ours * n_theirs, n_worlds] -> average over worlds
-        n_o, n_t = len(our_acts), len(their_acts)
-        mat = nn_vals.reshape(n_o, n_t, len(worlds)).mean(axis=2)
+    if collect_obs and obs_v >= 2:
+        raw_vals, raw5 = lc_sim.evaluate_matrix_ex(
+            worlds, my_idx, our_acts, their_acts,
+            rollouts_per_world=rollouts_per_world,
+            seed=seed,
+            collect_obs=True,
+            obs_version=obs_v,
+        )
+        if raw5 is not None:
+            n_leaf = len(our_acts) * len(their_acts) * len(worlds)
+            _, _, nn_vals = ev.evaluate_batch_bytes(raw5, n_leaf)  # type: ignore[attr-defined]
+            mat = nn_vals.reshape(len(our_acts), len(their_acts), len(worlds)).mean(axis=2)
+        else:
+            mat = np.asarray(raw_vals, dtype=np.float64).reshape(len(our_acts), len(their_acts))
     else:
-        mat = np.asarray(raw_vals, dtype=np.float64).reshape(len(our_acts), len(their_acts))
+        raw_vals, leaf_obs = lc_sim.evaluate_matrix(
+            worlds, my_idx, our_acts, their_acts,
+            rollouts_per_world=rollouts_per_world,
+            seed=seed,
+            collect_obs=collect_obs,
+            obs_version=1,
+        )
+        if collect_obs and leaf_obs is not None:
+            tok, ids, gf, am = leaf_obs
+            nn_vals = ev.evaluate_leaves(tok, ids, gf, am, raw_vals)
+            mat = nn_vals.reshape(len(our_acts), len(their_acts), len(worlds)).mean(axis=2)
+        else:
+            mat = np.asarray(raw_vals, dtype=np.float64).reshape(len(our_acts), len(their_acts))
 
     row_strat, col_strat, game_val = regret_matching(mat, iters=200)
 
-    # Selective 2-ply deepening on top contending (our_act, their_act) pairs
-    if deepen and len(our_acts) > 1 and len(their_acts) > 1 and not tracker.force_switch:
-        top_o = sorted(range(len(our_acts)), key=lambda i: (row_strat[i], float(mat[i] @ col_strat)), reverse=True)[:3]
-        top_t = sorted(range(len(their_acts)), key=lambda j: (col_strat[j], -float(row_strat @ mat[:, j])), reverse=True)[:3]
-        d_worlds = worlds[:min(3, len(worlds))]
-        for oi in top_o:
-            for ti in top_t:
-                a_our = our_acts[oi]
-                a_opp = their_acts[ti]
-                d_vals = []
-                for wi, w in enumerate(d_worlds):
-                    b2 = w.clone_battle()
-                    a0, a1 = (a_our, a_opp) if my_idx == 0 else (a_opp, a_our)
-                    done, _, _ = b2.step(a0, a1, seed=seed + 1009 + oi * 31 + ti * 7 + wi)
-                    if done or b2.winner is not None:
-                        d_vals.append(float(b2.heuristic_value(my_idx)))
-                        continue
-                    sub_o = b2.legal_actions(my_idx)[:4]
-                    sub_t = b2.legal_actions(1 - my_idx)[:4]
-                    if sub_o and sub_t:
-                        sv, _ = lc_sim.evaluate_matrix([b2], my_idx, sub_o, sub_t, rollouts_per_world=1, seed=seed + 2027 + wi, collect_obs=False)
-                        smat = np.asarray(sv, dtype=np.float64).reshape(len(sub_o), len(sub_t))
-                        _, _, s_gv = regret_matching(smat, iters=60)
-                        d_vals.append(s_gv)
-                    else:
-                        d_vals.append(float(b2.heuristic_value(my_idx)))
-                if d_vals:
-                    # Blend 60% 1-ply value + 40% 2-ply lookahead for stability
-                    mat[oi, ti] = 0.6 * mat[oi, ti] + 0.4 * float(np.mean(d_vals))
-        row_strat, col_strat, game_val = regret_matching(mat, iters=200)
+    # Online-weighted opponent mixture (also cached on tracker for next-turn Bayesian update)
+    opp_mix, preds_by_model = _build_opp_mixture(tracker, w0, opp_idx, opp_prior, their_acts, col_strat)
+    tracker.record_opp_predictions(preds_by_model)
+
+    # Step 2: Batched CRN Multi-Turn Play-outs + Sequential Halving + Policy Prior Bonus
+    playout_scores: dict[int, float] = {}
+    if deepen and len(our_acts) > 1 and not tracker.force_switch:
+        ev_1ply = {our_acts[i]: float(mat[i] @ col_strat) for i in range(len(our_acts))}
+        top6 = set(sorted(our_acts, key=lambda a: ev_1ply[a], reverse=True)[:6])
+        # Keep every action with prior >= 0.002 (never prunes 0.3% tactical sacs!) or in top-6 EV
+        cands = [a for a in our_acts if float(our_prior[a]) >= 0.002 or a in top6]
+        if len(cands) < 2:
+            cands = list(our_acts)
+
+        # CPU latency guard for neural play-outs
+        eff_depth = playout_depth
+        eff_futures = playout_futures
+        if ev.mode == "neural" and getattr(getattr(ev, "device", None), "type", "cpu") == "cpu":
+            eff_depth = min(eff_depth, 6)
+            eff_futures = min(eff_futures, 8)
+
+        f_r1 = max(4, eff_futures // 2)
+        f_r2 = max(f_r1, eff_futures)
+
+        # Round 1 across all candidates
+        if ev.mode == "neural":
+            r1 = _neural_crn_playouts(ev, worlds, my_idx, cands, opp_mix, eff_depth, f_r1, seed + 4001)
+        else:
+            vals1 = lc_sim.rollout_crn_heuristic(worlds, my_idx, cands, opp_mix.tolist(), eff_depth, f_r1, seed + 4001)
+            r1 = {a: float(v) for a, v in zip(cands, vals1)}
+        playout_scores.update(r1)
+
+        # Sequential Halving: keep top half for Round 2 with full CRN future budget
+        n_keep = max(2, (len(cands) + 1) // 2)
+        finalists = sorted(cands, key=lambda a: r1[a] + 0.02 * float(our_prior[a]), reverse=True)[:n_keep]
+        if len(finalists) >= 2 and f_r2 > f_r1:
+            if ev.mode == "neural":
+                r2 = _neural_crn_playouts(ev, worlds, my_idx, finalists, opp_mix, eff_depth, f_r2, seed + 8009)
+            else:
+                vals2 = lc_sim.rollout_crn_heuristic(worlds, my_idx, finalists, opp_mix.tolist(), eff_depth, f_r2, seed + 8009)
+                r2 = {a: float(v) for a, v in zip(finalists, vals2)}
+            playout_scores.update(r2)
 
     ranked_actions = []
     for i, act in enumerate(our_acts):
         kind, label = fmt_act(my_idx, act, is_ours=True)
-        ev_val = float(mat[i] @ col_strat)
+        ev_1ply = float(mat[i] @ col_strat)
         worst_idx = int(np.argmin(mat[i]))
-        _, worst_reply = fmt_act(1 - my_idx, their_acts[worst_idx], is_ours=False)
+        _, worst_reply = fmt_act(opp_idx, their_acts[worst_idx], is_ours=False)
+        p_val = playout_scores.get(int(act))
+        # Blend 1-ply equilibrium with multi-turn CRN play-out + small prior bonus for wrong-model safety
+        if p_val is not None:
+            ev_final = 0.65 * p_val + 0.35 * ev_1ply
+            sort_score = ev_final + 0.02 * float(our_prior[act])
+        else:
+            ev_final = ev_1ply
+            sort_score = ev_1ply
         ranked_actions.append({
             "action": int(act),
             "kind": kind,
             "label": label,
-            "win_pct": round(ev_val * 100.0, 1),
+            "win_pct": round(ev_final * 100.0, 1),
+            "playout_win_pct": round(p_val * 100.0, 1) if p_val is not None else None,
             "nash_pct": round(float(row_strat[i]) * 100.0, 1),
             "worst_case_pct": round(float(mat[i, worst_idx]) * 100.0, 1),
             "worst_reply": worst_reply,
             "prior_pct": round(float(our_prior[act]) * 100.0, 1),
+            "_sort": sort_score,
         })
 
-    ranked_actions.sort(key=lambda x: (x["nash_pct"], x["win_pct"]), reverse=True)
+    if playout_scores:
+        ranked_actions.sort(key=lambda x: (x["_sort"], x["nash_pct"]), reverse=True)
+    else:
+        ranked_actions.sort(key=lambda x: (x["nash_pct"], x["win_pct"]), reverse=True)
+    for item in ranked_actions:
+        item.pop("_sort", None)
+
     dt_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    top_win_pct = ranked_actions[0]["win_pct"] if ranked_actions else round(game_val * 100.0, 1)
 
     return {
         "format": tracker.fmt,
@@ -289,7 +457,7 @@ def analyze_position(
         "my_side": tracker.my_side,
         "engine_mode": f"{ev.mode}+search",
         "latency_ms": dt_ms,
-        "win_pct": round(game_val * 100.0, 1),
+        "win_pct": top_win_pct if playout_scores else round(game_val * 100.0, 1),
         "root_win_pct": round(root_val * 100.0, 1),
         "worlds": len(worlds),
         "actions": ranked_actions,
