@@ -49,7 +49,11 @@ Open **http://127.0.0.1:8765** in your browser for the Live Monitor, Replay Revi
 Both route requests through background/GM permissions to `http://127.0.0.1:8765/api/analyze` so HTTPS Showdown pages never hit mixed-content blocks.
 
 ### 3. Train Neural Checkpoints (Optional, GPU Recommended)
-The live helper works out of the box with `heuristic+search` on CPU for all 6 LC formats. To train Hog Clanker-strength neural checkpoints on a rented RTX 4090 / 5090 (Vast.ai / RunPod):
+The live helper works out of the box with `heuristic+search` on CPU for all 6 LC formats. To train strong neural checkpoints on **Google Colab Pro (L4 GPU recommended)** with automatic Google Drive save & resume:
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Quinn010/lc-battle-helper/blob/main/notebooks/train_colab.ipynb)
+
+Or on a rented RTX 4090 / 5090 (Vast.ai / RunPod):
 
 ```bash
 chmod +x scripts/setup_gpu_train.sh

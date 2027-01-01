@@ -52,16 +52,45 @@ def test_imitation_to_ppo_to_neural_search_smoke(tmp_path: Path):
         n_envs=8,
         rollout_steps=4,
         updates=2,
+        ppo_epochs=2,
+        minibatch_size=16,
+        save_every=1,
+        eval_every=1,
         compact=True,
         init_ckpt=imit_ckpt,
         out_path=ppo_ckpt,
         device_str="cpu",
+        use_amp=False,
         seed=2,
     )
     assert ppo_ckpt.exists()
+    state_ckpt = tmp_path / "gen4lc.pt.train_state.pt"
+    best_ckpt = tmp_path / "gen4lc_best.pt"
+    assert state_ckpt.exists()
+    assert best_ckpt.exists()
 
-    # Load into NeuralEvaluator and run live search
+    # Resume from update 2 -> 4
+    train_ppo(
+        fmt="gen4lc",
+        n_envs=8,
+        rollout_steps=4,
+        updates=4,
+        ppo_epochs=2,
+        minibatch_size=16,
+        save_every=1,
+        eval_every=1,
+        resume=True,
+        compact=True,
+        init_ckpt=imit_ckpt,
+        out_path=ppo_ckpt,
+        device_str="cpu",
+        use_amp=False,
+        seed=3,
+    )
+    # Load into NeuralEvaluator and verify metadata updated to 4
     ne = NeuralEvaluator("gen4lc", ppo_ckpt, device="cpu")
+    assert ne.meta.get("updates") == 4
+
     tr = BattleStateTracker("gen4lc", "p1")
     tr.apply_request({
         "active": [{"moves": [{"move": "Earthquake", "pp": 16}, {"move": "Aerial Ace", "pp": 32}]}],
@@ -90,3 +119,34 @@ def test_imitation_to_ppo_to_neural_search_smoke(tmp_path: Path):
     assert res["engine_mode"] == "neural+search"
     assert len(res["actions"]) >= 2
     assert 0.0 <= res["win_pct"] <= 100.0
+
+
+def test_colab_notebook_valid_json_and_python():
+    import ast
+    import json
+
+    nb_path = ROOT / "notebooks" / "train_colab.ipynb"
+    assert nb_path.exists()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    assert nb["metadata"].get("accelerator") == "GPU"
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) >= 6
+    for idx, cell in enumerate(code_cells):
+        raw_lines = cell["source"]
+        py_lines = []
+        skip_cont = False
+        for line in raw_lines:
+            stripped = line.lstrip()
+            if skip_cont:
+                skip_cont = stripped.rstrip().endswith("\\")
+                continue
+            if stripped.startswith(("!", "%")):
+                indent = line[: len(line) - len(stripped)]
+                py_lines.append(f"{indent}pass\n")
+                skip_cont = stripped.rstrip().endswith("\\")
+                continue
+            py_lines.append(line)
+        src = "".join(py_lines)
+        if src.strip():
+            ast.parse(src, filename=f"colab_cell_{idx}.py")

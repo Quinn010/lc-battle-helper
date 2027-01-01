@@ -138,32 +138,39 @@ class LCTransformerNet(nn.Module):
         p_glob = x[:, 16]
         feat = self.trunk(torch.cat([p_ours, p_opp, p_glob, global_feats], dim=-1))
 
-        policy_logits = self.policy_head(feat)
+        policy_logits = self.policy_head(feat).float()
         if action_mask is not None:
             policy_logits = policy_logits.masked_fill(~action_mask, -1e9)
 
-        value_logits = self.value_head(feat)
+        value_logits = self.value_head(feat).float()
         value_probs = F.softmax(value_logits, dim=-1)
-        value = (value_probs * self.bin_centers.view(1, -1)).sum(dim=-1)
+        value = (value_probs * self.bin_centers.float().view(1, -1)).sum(dim=-1)
 
         return {
             "policy_logits": policy_logits,
-            "opp_policy_logits": self.opp_policy_head(feat),
+            "opp_policy_logits": self.opp_policy_head(feat).float(),
             "value_logits": value_logits,
             "value": value,
-            "aux_turns": self.aux_turns(feat),
-            "aux_pp": self.aux_pp(feat),
-            "aux_fate": self.aux_fate(feat),
-            "aux_ko": self.aux_ko(feat),
+            "aux_turns": self.aux_turns(feat).float(),
+            "aux_pp": self.aux_pp(feat).float(),
+            "aux_fate": self.aux_fate(feat).float(),
+            "aux_ko": self.aux_ko(feat).float(),
         }
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
 
-def save_checkpoint(model: LCTransformerNet, path: Path, meta: dict[str, Any] | None = None) -> None:
+def atomic_torch_save(payload: Any, path: Path) -> None:
+    import os
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(payload, tmp_path)
+    os.replace(tmp_path, path)
+
+
+def save_checkpoint(model: LCTransformerNet, path: Path, meta: dict[str, Any] | None = None) -> None:
+    atomic_torch_save({
         "cfg": model.cfg,
         "state_dict": model.state_dict(),
         "meta": meta or {},

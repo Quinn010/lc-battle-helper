@@ -25,6 +25,15 @@ This guide explains how to train strong neural checkpoints (`checkpoints/gen{g}l
      - **Luck-adjusted GAE** subtracting scaled per-turn `luck_delta` from the Rust engine (reduces variance from crits, misses, flinches, freezes)
      - Periodic held-out validation-team evaluation (1/15 split) with automatic plateau LR halving
 
+## Google Colab Pro (Recommended for 200 Compute Units)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Quinn010/lc-battle-helper/blob/main/notebooks/train_colab.ipynb)
+
+- Select **Runtime → Change runtime type → L4 GPU** (~4.5–5.5 CU/hr → ~36–44 hrs on 200 CU).
+- Checkpoints, optimizer state, EMA anchor, league/HoF pools, and cached team pools are saved atomically to Google Drive (`/MyDrive/lc-battle-helper/`) every `--save-every` updates.
+- If a session disconnects, reopen the notebook and press **Runtime → Run all** — Stage 1 skips automatically if already saved, and Stage 2 resumes from the exact saved PPO update.
+- Both `train_imitation.py` and `train_ppo.py` automatically enable **BF16 AMP** on L4/A100 (or **FP16 AMP + GradScaler** on T4) with logits cast to FP32 before masking.
+
 ## Quick GPU Training (Vast.ai / RunPod RTX 4090 or 5090)
 
 ```bash

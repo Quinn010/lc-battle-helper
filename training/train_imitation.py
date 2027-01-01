@@ -65,12 +65,25 @@ def train_imitation(
     device_str: str | None = None,
     compact: bool = False,
     out_path: Path | None = None,
+    team_pool: Path | None = None,
+    use_amp: bool | None = None,
+    skip_if_exists: bool = False,
     seed: int = 42,
 ) -> Path:
+    save_path = out_path or (ROOT / "checkpoints" / f"{fmt}_imitation.pt")
+    if skip_if_exists and save_path.exists():
+        print(f"[imitation:{fmt}] checkpoint already exists at {save_path} — skipping.", flush=True)
+        return save_path
+
     gen = int(fmt[3])
     dex = lc_sim.Dex(str(ROOT / "data" / "dex" / f"gen{gen}.json"))
-    train_teams, _ = load_team_pool(fmt)
+    train_teams, _ = load_team_pool(fmt, pool_path=team_pool)
     device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
+
+    amp_enabled = (device.type == "cuda") if use_amp is None else (use_amp and device.type == "cuda")
+    amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+    use_scaler = amp_enabled and (amp_dtype == torch.float16)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     env = lc_sim.VecSelfPlayEnv(dex, train_teams, n_envs=n_envs, seed=seed)
     model = build_model(dex, compact=compact).to(device)
@@ -119,7 +132,7 @@ def train_imitation(
     T_val = torch.tensor(val_list, dtype=torch.float32, device=device)
     T_turn = torch.tensor(turn_list, dtype=torch.float32, device=device)
 
-    bs = min(128, n_samples)
+    bs = min(256 if device.type == "cuda" else 128, n_samples)
     model.train()
     for ep in range(epochs):
         perm = torch.randperm(n_samples, device=device)
@@ -127,22 +140,28 @@ def train_imitation(
         n_batches = 0
         for s in range(0, n_samples, bs):
             idx = perm[s:s + bs]
-            out = model(T_tok[idx], T_id[idx], T_gf[idx], T_mask[idx])
-            loss_pi = F.cross_entropy(out["policy_logits"], T_a0[idx])
-            loss_opp = F.cross_entropy(out["opp_policy_logits"], T_a1[idx])
-            v_tgt = hl_gauss_targets(T_val[idx], n_bins=model.n_bins)
-            loss_v = -(v_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(dim=-1).mean()
-            loss_aux = F.mse_loss(out["aux_turns"].squeeze(-1), T_turn[idx])
-            loss = loss_pi + 0.5 * loss_opp + loss_v + 0.3 * loss_aux
-            opt.zero_grad()
-            loss.backward()
+            opt.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                out = model(T_tok[idx], T_id[idx], T_gf[idx], T_mask[idx])
+                loss_pi = F.cross_entropy(out["policy_logits"], T_a0[idx])
+                loss_opp = F.cross_entropy(out["opp_policy_logits"], T_a1[idx])
+                v_tgt = hl_gauss_targets(T_val[idx], n_bins=model.n_bins)
+                loss_v = -(v_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(dim=-1).mean()
+                loss_aux = F.mse_loss(out["aux_turns"].squeeze(-1), T_turn[idx])
+                loss = loss_pi + 0.5 * loss_opp + loss_v + 0.3 * loss_aux
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             tot_loss += float(loss.item())
             n_batches += 1
-        print(f"[imitation:{fmt}] epoch {ep+1}/{epochs} loss={tot_loss/max(n_batches,1):.4f} samples={n_samples}")
+        print(
+            f"[imitation:{fmt}] epoch {ep+1}/{epochs} loss={tot_loss/max(n_batches,1):.4f} "
+            f"samples={n_samples} amp={amp_dtype if amp_enabled else 'off'}",
+            flush=True,
+        )
 
-    save_path = out_path or (ROOT / "checkpoints" / f"{fmt}_imitation.pt")
     save_checkpoint(model, save_path, meta={"format": fmt, "stage": "imitation", "samples": n_samples})
     return save_path
 
@@ -156,8 +175,13 @@ def main() -> int:
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--device", default=None)
     ap.add_argument("--compact", action="store_true")
+    ap.add_argument("--team-pool", type=Path, default=None)
+    ap.add_argument("--amp", action="store_true", default=None)
+    ap.add_argument("--no-amp", action="store_true")
+    ap.add_argument("--skip-if-exists", action="store_true")
     ap.add_argument("--out", type=Path, default=None)
     args = ap.parse_args()
+    use_amp = False if args.no_amp else args.amp
     p = train_imitation(
         fmt=args.format,
         n_envs=args.n_envs,
@@ -167,8 +191,11 @@ def main() -> int:
         device_str=args.device,
         compact=args.compact,
         out_path=args.out,
+        team_pool=args.team_pool,
+        use_amp=use_amp,
+        skip_if_exists=args.skip_if_exists,
     )
-    print(f"Saved imitation checkpoint: {p}")
+    print(f"Saved imitation checkpoint: {p}", flush=True)
     return 0
 
 

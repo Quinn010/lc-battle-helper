@@ -11,8 +11,8 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def load_team_pool(fmt: str) -> tuple[list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
-    path = ROOT / "data" / "teams" / f"{fmt}_pool.json"
+def load_team_pool(fmt: str, pool_path: Path | None = None) -> tuple[list[list[dict[str, Any]]], list[list[dict[str, Any]]]]:
+    path = Path(pool_path) if pool_path is not None else (ROOT / "data" / "teams" / f"{fmt}_pool.json")
     data = json.loads(path.read_text(encoding="utf-8"))
     train_teams: list[list[dict[str, Any]]] = []
     val_teams: list[list[dict[str, Any]]] = []
