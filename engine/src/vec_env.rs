@@ -5,6 +5,7 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 
+#[allow(dead_code)]
 pub struct StepBatch {
     pub tokens: Vec<f32>,         // [N, 18, 64]
     pub token_ids: Vec<i32>,      // [N, 18, 6]

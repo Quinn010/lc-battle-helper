@@ -5,6 +5,7 @@ use rand::rngs::SmallRng;
 use rand::SeedableRng;
 use rayon::prelude::*;
 
+#[allow(dead_code)]
 pub struct MatrixResult {
     /// Flattened [n_ours * n_theirs] mean heuristic value for `side`
     pub values: Vec<f32>,

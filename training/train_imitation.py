@@ -56,6 +56,15 @@ def build_model(dex: lc_sim.Dex, compact: bool = False) -> LCTransformerNet:
     )
 
 
+def bytes_to_obs_arrays(raw: tuple[bytes, bytes, bytes, bytes], n_envs: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    b_tok, b_id, b_gf, b_mask = raw
+    t_arr = np.frombuffer(b_tok, dtype=np.float32).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.TOKEN_DIM).copy()
+    i_arr = np.frombuffer(b_id, dtype=np.int32).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN).copy()
+    g_arr = np.frombuffer(b_gf, dtype=np.float32).reshape(n_envs, lc_sim.GLOBAL_DIM).copy()
+    m_arr = np.frombuffer(b_mask, dtype=np.bool_).reshape(n_envs, lc_sim.N_ACTIONS).copy()
+    return t_arr, i_arr, g_arr, m_arr
+
+
 def train_imitation(
     fmt: str = "gen4lc",
     n_envs: int = 32,
@@ -79,6 +88,8 @@ def train_imitation(
     dex = lc_sim.Dex(str(ROOT / "data" / "dex" / f"gen{gen}.json"))
     train_teams, _ = load_team_pool(fmt, pool_path=team_pool)
     device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
 
     amp_enabled = (device.type == "cuda") if use_amp is None else (use_amp and device.type == "cuda")
     amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
@@ -95,15 +106,10 @@ def train_imitation(
 
     env_traj: list[list[int]] = [[] for _ in range(n_envs)]
     for _step in range(rollout_steps):
-        tok, ids, gf, mask = env.observe(side=0, hidden=True)
+        t_arr, i_arr, g_arr, m_arr = bytes_to_obs_arrays(env.observe_bytes(side=0, hidden=True), n_envs)
         a0 = env.heuristic_actions(0)
         a1 = env.heuristic_actions(1)
         rewards, _lucks, dones, winners = env.step_all(a0, a1, auto_reset=True)
-
-        t_arr = np.asarray(tok, dtype=np.float32).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.TOKEN_DIM)
-        i_arr = np.asarray(ids, dtype=np.int64).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN)
-        g_arr = np.asarray(gf, dtype=np.float32).reshape(n_envs, lc_sim.GLOBAL_DIM)
-        m_arr = np.asarray(mask, dtype=np.bool_).reshape(n_envs, lc_sim.N_ACTIONS)
 
         base_idx = len(val_list)
         for ei in range(n_envs):
@@ -123,10 +129,10 @@ def train_imitation(
                 env_traj[ei].clear()
 
     n_samples = len(val_list)
-    T_tok = torch.tensor(np.stack(tok_list), dtype=torch.float32, device=device)
-    T_id = torch.tensor(np.stack(id_list), dtype=torch.long, device=device)
-    T_gf = torch.tensor(np.stack(gf_list), dtype=torch.float32, device=device)
-    T_mask = torch.tensor(np.stack(mask_list), dtype=torch.bool, device=device)
+    T_tok = torch.from_numpy(np.stack(tok_list)).to(device)
+    T_id = torch.from_numpy(np.stack(id_list)).to(device=device, dtype=torch.long)
+    T_gf = torch.from_numpy(np.stack(gf_list)).to(device)
+    T_mask = torch.from_numpy(np.stack(mask_list)).to(device)
     T_a0 = torch.tensor(act0_list, dtype=torch.long, device=device)
     T_a1 = torch.tensor(act1_list, dtype=torch.long, device=device)
     T_val = torch.tensor(val_list, dtype=torch.float32, device=device)

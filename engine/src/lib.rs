@@ -6,15 +6,20 @@ mod search;
 mod vec_env;
 
 use battle::{Battle, Pokemon, N_ACTIONS};
-use damage::{calc_damage_rolls, calc_stat, DamageField, DamageMon};
-use dex::{nature_multipliers, Dex, ATK, DEF, HP, SPA, SPD, SPE};
+use damage::{calc_damage_rolls, calc_stat, DamageField};
+use dex::{Dex, HP};
 use encode::{encode_observation, heuristic_policy, heuristic_value, GLOBAL_DIM, N_IDS_PER_TOKEN, N_TOKENS, TOKEN_DIM};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList};
 use rand::rngs::SmallRng;
 use rand::SeedableRng;
 use std::sync::Arc;
 use vec_env::VecSelfPlayEnv;
+
+#[inline]
+fn slice_as_bytes<T: Copy>(s: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, std::mem::size_of_val(s)) }
+}
 
 #[pyclass(name = "Dex")]
 #[derive(Clone)]
@@ -456,13 +461,51 @@ impl PyVecSelfPlayEnv {
         (b.tokens, b.token_ids, b.global_feats, b.action_masks)
     }
 
+    #[pyo3(signature = (side=0, hidden=true))]
+    fn observe_bytes(&self, py: Python<'_>, side: usize, hidden: bool) -> (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>) {
+        let b = py.allow_threads(|| self.inner.observe_side(side, &self.dex, hidden));
+        (
+            PyBytes::new(py, slice_as_bytes(&b.tokens)).unbind(),
+            PyBytes::new(py, slice_as_bytes(&b.token_ids)).unbind(),
+            PyBytes::new(py, slice_as_bytes(&b.global_feats)).unbind(),
+            PyBytes::new(py, slice_as_bytes(&b.action_masks)).unbind(),
+        )
+    }
+
+    #[pyo3(signature = (hidden=true))]
+    fn observe_both_bytes(
+        &self,
+        py: Python<'_>,
+        hidden: bool,
+    ) -> ((Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>), (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>)) {
+        let (b0, b1) = py.allow_threads(|| {
+            let o0 = self.inner.observe_side(0, &self.dex, hidden);
+            let o1 = self.inner.observe_side(1, &self.dex, hidden);
+            (o0, o1)
+        });
+        (
+            (
+                PyBytes::new(py, slice_as_bytes(&b0.tokens)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b0.token_ids)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b0.global_feats)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b0.action_masks)).unbind(),
+            ),
+            (
+                PyBytes::new(py, slice_as_bytes(&b1.tokens)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b1.token_ids)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b1.global_feats)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b1.action_masks)).unbind(),
+            ),
+        )
+    }
+
     fn heuristic_actions(&self, side: usize) -> Vec<u8> {
         self.inner.heuristic_actions(side, &self.dex)
     }
 
     #[pyo3(signature = (acts0, acts1, auto_reset=true))]
-    fn step_all(&mut self, acts0: Vec<u8>, acts1: Vec<u8>, auto_reset: bool) -> (Vec<f32>, Vec<f32>, Vec<bool>, Vec<i8>) {
-        self.inner.step_all(&acts0, &acts1, &self.dex, auto_reset)
+    fn step_all(&mut self, py: Python<'_>, acts0: Vec<u8>, acts1: Vec<u8>, auto_reset: bool) -> (Vec<f32>, Vec<f32>, Vec<bool>, Vec<i8>) {
+        py.allow_threads(|| self.inner.step_all(&acts0, &acts1, &self.dex, auto_reset))
     }
 
     #[staticmethod]

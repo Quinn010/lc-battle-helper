@@ -448,7 +448,7 @@ impl Battle {
         }
 
         let mon = side.active_mon();
-        let it = to_id(&dex.item_names[mon.item_id as usize]);
+        let _it = to_id(&dex.item_names[mon.item_id as usize]);
         let has_z_crystal = self.gen == 7 && !side.z_used && dex.item_is_z.get(mon.item_id as usize).copied().unwrap_or(false);
 
         let mut any_move = false;

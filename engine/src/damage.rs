@@ -1,4 +1,4 @@
-use crate::dex::{to_id, Category, Dex, ATK, DEF, HP, SPA, SPD, SPE};
+use crate::dex::{to_id, Category, Dex, ATK, DEF, HP, SPA, SPD};
 
 /// Standard Gen 3-8 stat formula.
 /// For LC, level = 5. Supports arbitrary IVs (e.g. 0 HP IV for 19 HP Life Orb, 30 IV for Hidden Power).
@@ -16,12 +16,6 @@ pub fn calc_stat(base: u16, iv: u8, ev: u8, level: u8, nature_mult_10: u8, is_hp
         let raw = ((2 * b + i + e) * l) / 100 + 5;
         ((raw * nature_mult_10 as u32) / 10) as u16
     }
-}
-
-/// Showdown / Game Freak rounding: rounds half DOWN (<= 0.5 down, > 0.5 up).
-#[inline]
-pub fn poke_round(num: u32) -> u32 {
-    num
 }
 
 /// Multiply by a 4096-scale modifier using pokeRound: (val * mod + 2048 - 1) >> 12
@@ -314,8 +308,7 @@ pub fn calc_damage_rolls(
     let dfn_has_removable_item = dfn.item_id != 0;
     if !field.use_z {
         if mv_key == "knockoff" && gen >= 6 && dfn_has_removable_item {
-            // Standard removable item in LC
-            bp = bp; // 1.5x applied in bp_mods below
+            // 1.5x applied in bp_mods below
         } else if mv_key == "facade" && matches!(att.status, 1 | 2 | 3 | 4) {
             bp *= 2;
         } else if mv_key == "hex" && dfn.status != 0 {

@@ -150,3 +150,44 @@ def test_colab_notebook_valid_json_and_python():
         src = "".join(py_lines)
         if src.strip():
             ast.parse(src, filename=f"colab_cell_{idx}.py")
+
+
+def test_observe_bytes_exact_and_faster():
+    import time
+    import numpy as np
+    from training.teams import load_team_pool
+
+    dex = lc_sim.Dex(str(ROOT / "data" / "dex" / "gen4.json"))
+    train_teams, _ = load_team_pool("gen4lc")
+    n_envs = 128
+    env = lc_sim.VecSelfPlayEnv(dex, train_teams, n_envs=n_envs, seed=7)
+
+    # Bit-for-bit parity check (side 0 and side 1)
+    tok_l0, id_l0, gf_l0, m_l0 = env.observe(side=0, hidden=True)
+    tok_l1, id_l1, gf_l1, m_l1 = env.observe(side=1, hidden=True)
+    raw0, raw1 = env.observe_both_bytes(hidden=True)
+    raw0_single = env.observe_bytes(side=0, hidden=True)
+
+    for raw, tl, il, gl, ml in [
+        (raw0, tok_l0, id_l0, gf_l0, m_l0),
+        (raw0_single, tok_l0, id_l0, gf_l0, m_l0),
+        (raw1, tok_l1, id_l1, gf_l1, m_l1),
+    ]:
+        assert np.array_equal(np.frombuffer(raw[0], dtype=np.float32), np.asarray(tl, dtype=np.float32))
+        assert np.array_equal(np.frombuffer(raw[1], dtype=np.int32), np.asarray(il, dtype=np.int32))
+        assert np.array_equal(np.frombuffer(raw[2], dtype=np.float32), np.asarray(gl, dtype=np.float32))
+        assert np.array_equal(np.frombuffer(raw[3], dtype=np.bool_), np.asarray(ml, dtype=np.bool_))
+
+    # Speedup check
+    iters = 5
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        env.observe(side=0, hidden=True)
+    dt_list = time.perf_counter() - t0
+
+    t1 = time.perf_counter()
+    for _ in range(iters):
+        env.observe_bytes(side=0, hidden=True)
+    dt_bytes = time.perf_counter() - t1
+    print(f"\n[bench] observe list={dt_list*1000:.1f}ms vs observe_bytes={dt_bytes*1000:.1f}ms ({dt_list/max(dt_bytes,1e-6):.1f}x faster)")
+    assert dt_bytes < dt_list

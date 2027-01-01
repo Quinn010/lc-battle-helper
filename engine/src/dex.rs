@@ -3,7 +3,6 @@ use serde::Deserialize;
 use std::fs;
 use std::path::Path;
 
-pub const NUM_STATS: usize = 6;
 pub const HP: usize = 0;
 pub const ATK: usize = 1;
 pub const DEF: usize = 2;
