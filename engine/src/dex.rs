@@ -86,6 +86,7 @@ pub struct MoveData {
 pub struct Dex {
     pub gen: u8,
     pub type_names: Vec<String>,
+    pub type_keys: Vec<String>,
     pub type_map: AHashMap<String, u8>,
     pub type_chart: Vec<Vec<f32>>, // [atk][def] -> 0.0, 0.5, 1.0, 2.0
     pub species: Vec<SpeciesData>,
@@ -93,8 +94,11 @@ pub struct Dex {
     pub moves: Vec<MoveData>,
     pub move_map: AHashMap<String, u16>,
     pub ability_names: Vec<String>,
+    pub ability_keys: Vec<String>,
     pub ability_map: AHashMap<String, u16>,
     pub item_names: Vec<String>,
+    pub item_keys: Vec<String>,
+    pub item_flags: Vec<u8>,
     pub item_map: AHashMap<String, u16>,
     pub item_is_berry: Vec<bool>,
     pub item_is_gem: Vec<bool>,
@@ -380,10 +384,13 @@ impl Dex {
 
         let mut type_names = raw.types;
         type_names.sort();
+        let mut type_keys = Vec::with_capacity(type_names.len());
         let mut type_map = AHashMap::new();
         for (i, t) in type_names.iter().enumerate() {
-            type_map.insert(to_id(t), i as u8);
+            let tk = to_id(t);
+            type_map.insert(tk.clone(), i as u8);
             type_map.insert(t.clone(), i as u8);
+            type_keys.push(tk);
         }
         let nt = type_names.len();
         let mut type_chart = vec![vec![1.0f32; nt]; nt];
@@ -399,6 +406,7 @@ impl Dex {
 
         // Index abilities (0 = none)
         let mut ability_names = vec![String::new()];
+        let mut ability_keys = vec![String::new()];
         let mut ability_map = AHashMap::new();
         ability_map.insert(String::new(), 0);
         let mut abil_keys: Vec<String> = raw.abilities.keys().cloned().collect();
@@ -406,13 +414,17 @@ impl Dex {
         for k in abil_keys {
             let id = ability_names.len() as u16;
             let name = raw.abilities[&k].name.clone();
+            let ak = to_id(&name);
             ability_map.insert(to_id(&k), id);
-            ability_map.insert(to_id(&name), id);
+            ability_map.insert(ak.clone(), id);
             ability_names.push(name);
+            ability_keys.push(ak);
         }
 
         // Index items (0 = none)
         let mut item_names = vec![String::new()];
+        let mut item_keys_vec = vec![String::new()];
+        let mut item_flags = vec![0u8];
         let mut item_map = AHashMap::new();
         item_map.insert(String::new(), 0);
         let mut item_is_berry = vec![false];
@@ -424,9 +436,22 @@ impl Dex {
         for k in item_keys {
             let id = item_names.len() as u16;
             let ri = &raw.items[&k];
+            let ik = to_id(&ri.name);
+            let flag = match ik.as_str() {
+                "eviolite" => 1u8,
+                "oranberry" => 2u8,
+                "berryjuice" => 4u8,
+                "choicescarf" => 8u8,
+                "lifeorb" => 16u8,
+                "focussash" => 32u8,
+                "choiceband" | "choicespecs" => 64u8,
+                _ => 0u8,
+            };
             item_map.insert(to_id(&k), id);
-            item_map.insert(to_id(&ri.name), id);
+            item_map.insert(ik.clone(), id);
             item_names.push(ri.name.clone());
+            item_keys_vec.push(ik);
+            item_flags.push(flag);
             item_is_berry.push(ri.is_berry);
             item_is_gem.push(ri.is_gem);
             item_is_z.push(ri.z_move);
@@ -467,11 +492,12 @@ impl Dex {
             if ability_ids.is_empty() {
                 ability_ids.push(0);
             }
+            let sp_key = to_id(&rs.name);
             species_map.insert(to_id(&k), id);
-            species_map.insert(to_id(&rs.name), id);
+            species_map.insert(sp_key.clone(), id);
             species.push(SpeciesData {
                 id,
-                key: k,
+                key: sp_key,
                 name: rs.name.clone(),
                 types,
                 base_stats: [
@@ -634,6 +660,7 @@ impl Dex {
         Ok(Self {
             gen: raw.gen,
             type_names,
+            type_keys,
             type_map,
             type_chart,
             species,
@@ -641,14 +668,42 @@ impl Dex {
             moves,
             move_map,
             ability_names,
+            ability_keys,
             ability_map,
             item_names,
+            item_keys: item_keys_vec,
+            item_flags,
             item_map,
             item_is_berry,
             item_is_gem,
             item_is_z,
             item_fling_bp,
         })
+    }
+
+    #[inline]
+    pub fn type_key(&self, id: u8) -> &str {
+        self.type_keys.get(id as usize).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn ability_key(&self, id: u16) -> &str {
+        self.ability_keys.get(id as usize).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn item_key(&self, id: u16) -> &str {
+        self.item_keys.get(id as usize).map(|s| s.as_str()).unwrap_or("")
+    }
+
+    #[inline]
+    pub fn item_flag(&self, id: u16) -> u8 {
+        self.item_flags.get(id as usize).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    pub fn species_key(&self, id: u16) -> &str {
+        self.species.get(id as usize).map(|s| s.key.as_str()).unwrap_or("")
     }
 
     pub fn type_id(&self, name: &str) -> Option<u8> {

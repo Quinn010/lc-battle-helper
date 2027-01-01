@@ -1,5 +1,5 @@
 use crate::damage::{calc_damage_rolls, calc_stat, DamageField, DamageMon};
-use crate::dex::{nature_multipliers, to_id, Category, Dex, ATK, DEF, HP, SPA, SPD, SPE};
+use crate::dex::{nature_multipliers, Category, Dex, ATK, DEF, HP, SPA, SPD, SPE};
 use rand::Rng;
 
 pub const N_ACTIONS: usize = 14;
@@ -137,9 +137,9 @@ impl Pokemon {
                 return false;
             }
         }
-        let ab = to_id(&dex.ability_names[self.ability_id as usize]);
+        let ab = dex.ability_key(self.ability_id);
         if ab == "levitate" {
-            let it = to_id(&dex.item_names[self.item_id as usize]);
+            let it = dex.item_key(self.item_id);
             if it != "ironball" {
                 return false;
             }
@@ -188,7 +188,7 @@ impl Pokemon {
             self.status_turns = 0;
         }
         // Natural Cure heals status on switch
-        let ab = to_id(&dex.ability_names[self.ability_id as usize]);
+        let ab = dex.ability_key(self.ability_id);
         if ab == "naturalcure" && self.status != 0 {
             self.status = 0;
             self.status_turns = 0;
@@ -212,8 +212,8 @@ impl Pokemon {
         if self.cur_hp == 0 || raw_dmg == 0 {
             return 0;
         }
-        let ab = to_id(&dex.ability_names[self.ability_id as usize]);
-        let it = to_id(&dex.item_names[self.item_id as usize]);
+        let ab = dex.ability_key(self.ability_id);
+        let it = dex.item_key(self.item_id);
 
         let mut dmg = raw_dmg;
         if is_direct_hit && dmg >= self.cur_hp && self.cur_hp == self.stats[HP] {
@@ -232,9 +232,9 @@ impl Pokemon {
 
         // Check healing berries (Oran Berry +10 HP, Berry Juice +20 HP, Sitrus Berry +25% HP)
         if self.cur_hp > 0 && is_direct_hit {
-            let cur_it = to_id(&dex.item_names[self.item_id as usize]);
+            let cur_it = dex.item_key(self.item_id);
             if self.cur_hp * 2 <= self.stats[HP] {
-                let heal_amt = match cur_it.as_str() {
+                let heal_amt = match cur_it {
                     "oranberry" => 10u16,
                     "berryjuice" => 20u16,
                     "sitrusberry" => (self.stats[HP] / 4).max(1),
@@ -391,8 +391,8 @@ impl Battle {
         } else if b < 0 {
             spe = (spe * 2) / (2 + (-b) as u32);
         }
-        let ab = to_id(&dex.ability_names[mon.ability_id as usize]);
-        let it = to_id(&dex.item_names[mon.item_id as usize]);
+        let ab = dex.ability_key(mon.ability_id);
+        let it = dex.item_key(mon.item_id);
         if it == "choicescarf" {
             spe = (spe * 3) / 2;
         } else if it == "ironball" || it == "machobrace" {
@@ -448,7 +448,7 @@ impl Battle {
         }
 
         let mon = side.active_mon();
-        let _it = to_id(&dex.item_names[mon.item_id as usize]);
+        let _it = dex.item_key(mon.item_id);
         let has_z_crystal = self.gen == 7 && !side.z_used && dex.item_is_z.get(mon.item_id as usize).copied().unwrap_or(false);
 
         let mut any_move = false;
@@ -499,8 +499,8 @@ impl Battle {
         mon.first_turn = true;
         mon.choice_lock = 255;
 
-        let it = to_id(&dex.item_names[mon.item_id as usize]);
-        let ab = to_id(&dex.ability_names[mon.ability_id as usize]);
+        let it = dex.item_key(mon.item_id);
+        let ab = dex.ability_key(mon.ability_id);
         let has_boots = self.gen >= 8 && it == "heavydutyboots";
 
         if !has_boots && ab != "magicguard" {
@@ -570,8 +570,8 @@ impl Battle {
                 self.terrain = 4; self.terrain_turns = 5;
             } else if ab == "intimidate" {
                 let opp = self.sides[1 - side_idx].active_mon_mut();
-                let oab = to_id(&dex.ability_names[opp.ability_id as usize]);
-                if !opp.is_fainted() && opp.sub_hp == 0 && !matches!(oab.as_str(), "clearbody" | "whitesmoke" | "hypercutter" | "innerfocus" | "oblivious") {
+                let oab = dex.ability_key(opp.ability_id);
+                if !opp.is_fainted() && opp.sub_hp == 0 && !matches!(oab, "clearbody" | "whitesmoke" | "hypercutter" | "innerfocus" | "oblivious") {
                     opp.boosts[ATK] = (opp.boosts[ATK] - 1).clamp(-6, 6);
                 }
             }
@@ -597,7 +597,7 @@ impl Battle {
             "teleport" if self.gen >= 8 => prio = -6,
             _ => {}
         }
-        let ab = to_id(&dex.ability_names[mon.ability_id as usize]);
+        let ab = dex.ability_key(mon.ability_id);
         if ab == "prankster" && mv.category == Category::Status && self.gen >= 5 {
             prio += 1;
         }
@@ -741,8 +741,8 @@ impl Battle {
                 if mon.pp[mslot] > 0 { mon.pp[mslot] -= 1; }
                 mon.revealed_moves[mslot] = true;
                 mon.last_move = mslot as u8;
-                let it = to_id(&dex.item_names[mon.item_id as usize]);
-                if matches!(it.as_str(), "choiceband" | "choicespecs" | "choicescarf") {
+                let it = dex.item_key(mon.item_id);
+                if matches!(it, "choiceband" | "choicespecs" | "choicescarf") {
                     mon.choice_lock = mslot as u8;
                 }
                 if use_z {
@@ -794,7 +794,7 @@ impl Battle {
             // Accuracy check
             if !use_z && mv.accuracy > 0 && mv.accuracy < 100 {
                 let mut acc = mv.accuracy as f64;
-                let att_ab = to_id(&dex.ability_names[self.sides[att].active_mon().ability_id as usize]);
+                let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
                 if att_ab == "hustle" && mv.category == Category::Physical { acc *= 0.8; }
                 else if att_ab == "compoundeyes" { acc *= 1.3; }
                 if mv.key == "thunder" || mv.key == "hurricane" {
@@ -825,7 +825,7 @@ impl Battle {
                 if mv.multihit_min == mv.multihit_max {
                     hits = mv.multihit_min;
                 } else {
-                    let ab = to_id(&dex.ability_names[self.sides[att].active_mon().ability_id as usize]);
+                    let ab = dex.ability_key(self.sides[att].active_mon().ability_id);
                     if ab == "skilllink" {
                         hits = mv.multihit_max;
                     } else {
@@ -876,7 +876,7 @@ impl Battle {
                     if self.sides[def].active_mon().item_id != 0 {
                         self.sides[def].active_mon_mut().item_id = 0;
                         self.sides[def].active_mon_mut().item_revealed = true;
-                        let oab = to_id(&dex.ability_names[self.sides[def].active_mon().ability_id as usize]);
+                        let oab = dex.ability_key(self.sides[def].active_mon().ability_id);
                         if oab == "unburden" { self.sides[def].active_mon_mut().unburden = true; }
                     }
                 }
@@ -893,7 +893,7 @@ impl Battle {
 
                 // Secondary effects
                 if mv.sec_chance > 0 && !self.sides[def].active_mon().is_fainted() {
-                    let att_ab = to_id(&dex.ability_names[self.sides[att].active_mon().ability_id as usize]);
+                    let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
                     let chance = if att_ab == "serenegrace" { (mv.sec_chance as u16 * 2).min(100) as u8 } else { mv.sec_chance };
                     if att_ab != "sheerforce" && rng.gen_range(0..100u8) < chance {
                         if mv.sec_status != 0 && self.sides[def].active_mon().status == 0 {
@@ -927,12 +927,12 @@ impl Battle {
                     let heal = ((total_dmg as u32 * mv.drain_num as u32) / mv.drain_den as u32).max(1) as u16;
                     self.sides[att].active_mon_mut().heal(heal);
                 }
-                let att_ab = to_id(&dex.ability_names[self.sides[att].active_mon().ability_id as usize]);
+                let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
                 if mv.recoil_den > 0 && att_ab != "rockhead" && att_ab != "magicguard" {
                     let rec = ((total_dmg as u32 * mv.recoil_num as u32) / mv.recoil_den as u32).max(1) as u16;
                     self.sides[att].active_mon_mut().apply_damage(rec, dex, false);
                 }
-                let att_it = to_id(&dex.item_names[self.sides[att].active_mon().item_id as usize]);
+                let att_it = dex.item_key(self.sides[att].active_mon().item_id);
                 if att_it == "lifeorb" && !use_z && att_ab != "magicguard" && att_ab != "sheerforce" {
                     // Exact floor(maxHP / 10): 1 HP at 19 HP, 2 HP at 20 HP!
                     let lo = (self.sides[att].active_mon().stats[HP] / 10).max(1);
@@ -1128,8 +1128,8 @@ impl Battle {
 
             let mon = self.sides[s].active_mon();
             if mon.is_fainted() { continue; }
-            let ab = to_id(&dex.ability_names[mon.ability_id as usize]);
-            let it = to_id(&dex.item_names[mon.item_id as usize]);
+            let ab = dex.ability_key(mon.ability_id);
+            let it = dex.item_key(mon.item_id);
             let maxhp = mon.stats[HP];
 
             // Weather chip
@@ -1138,12 +1138,12 @@ impl Battle {
                     let imm = has_type_id(mon.types, dex.type_id("rock"))
                         || has_type_id(mon.types, dex.type_id("ground"))
                         || has_type_id(mon.types, dex.type_id("steel"))
-                        || matches!(ab.as_str(), "sandveil" | "sandrush" | "sandforce" | "overcoat");
+                        || matches!(ab, "sandveil" | "sandrush" | "sandforce" | "overcoat");
                     if !imm {
                         self.sides[s].active_mon_mut().apply_damage((maxhp / 16).max(1), dex, false);
                     }
                 } else if self.weather == 4 {
-                    let imm = has_type_id(mon.types, dex.type_id("ice")) || matches!(ab.as_str(), "icebody" | "snowcloak" | "slushrush" | "overcoat");
+                    let imm = has_type_id(mon.types, dex.type_id("ice")) || matches!(ab, "icebody" | "snowcloak" | "slushrush" | "overcoat");
                     if !imm {
                         self.sides[s].active_mon_mut().apply_damage((maxhp / 16).max(1), dex, false);
                     }

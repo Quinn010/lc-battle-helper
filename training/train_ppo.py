@@ -2,20 +2,16 @@
 """
 Hog Clanker / Wolfe_Alt6767 / Tactigon PPO Self-Play Trainer for Gen 3-8 LC.
 
-Key ingredients:
-  * Parallel Rust VecSelfPlayEnv with zero-copy PyBytes observations (no Python list overhead!)
-  * League + Hall of Fame opponent pool (50% current self, 30% past checkpoints, 20% Hall of Fame)
-  * Batched dual-side GPU forward pass + 2x training data per game during self-play
-  * KL penalty anchor to imitation checkpoint / EMA target network
-  * Luck-adjusted GAE advantage variance reduction using Rust `luck_delta` (Hog Clanker!)
-  * 30% weighted auxiliary losses (remaining turns, opp action)
-  * Minibatch PPO epochs + BF16/FP16 AMP + TF32 (optimized for Colab Pro L4/T4/A100 GPUs)
-  * Atomic periodic auto-save + full `.train_state.pt` resume (disconnect-safe on Google Drive!)
-  * Periodic held-out validation evaluation vs heuristic + automatic LR halving on plateau
-
-Usage:
-  python training/train_ppo.py --format gen4lc --device cuda --n-envs 1024 --minibatch-size 4096 --updates 3000 --resume
-  python training/train_ppo.py --format gen4lc --smoke-test
+Max-speed L4/T4/A100 GPU architecture:
+  * Zero-allocation Rust keys + fused `step_and_observe_both_bytes` (single Rayon pass)
+  * Preallocated contiguous BF16/int32 GPU rollout buffers + pinned host staging
+  * Batched dual-side GPU forward pass + 2x training samples/game during self-play
+  * Fast log_softmax + torch.multinomial + gather (no Categorical validate_args syncs)
+  * Precomputed KL `anchor_probs` once per update (zero redundant anchor passes)
+  * dropout=0 during PPO (exact ratio + fastest Flash/CuDNN SDPA) + fused AdamW
+  * Optional `torch.compile` (`--compile`), saving clean `raw_model` state dicts
+  * Atomic periodic auto-save + full `.train_state.pt` resume (disconnect-safe on Drive!)
+  * Luck-adjusted GAE variance reduction + automatic plateau LR halving
 """
 
 from __future__ import annotations
@@ -30,6 +26,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,30 +39,54 @@ from training.teams import load_team_pool, mutate_team
 from training.train_imitation import build_model
 
 
+def _disable_dropout(model: nn.Module) -> None:
+    """Disable dropout during PPO for exact rollout/update policy ratios and fastest SDPA kernels."""
+    for m in model.modules():
+        if isinstance(m, nn.Dropout):
+            m.p = 0.0
+
+
 def bytes_to_tensors(
     raw: tuple[bytes, bytes, bytes, bytes],
     n_envs: int,
     device: torch.device,
+    tok_dtype: torch.dtype = torch.float32,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Convert contiguous Rust PyBytes observation buffers directly to GPU tensors with zero Python loops."""
+    """Convert contiguous Rust PyBytes buffers to GPU tensors with zero Python loops."""
     b_tok, b_id, b_gf, b_mask = raw
     t_tok = torch.from_numpy(
         np.frombuffer(b_tok, dtype=np.float32).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.TOKEN_DIM).copy()
-    ).to(device, non_blocking=True)
+    )
     t_id = torch.from_numpy(
         np.frombuffer(b_id, dtype=np.int32).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN).copy()
-    ).to(device, non_blocking=True, dtype=torch.long)
+    )
     t_gf = torch.from_numpy(
         np.frombuffer(b_gf, dtype=np.float32).reshape(n_envs, lc_sim.GLOBAL_DIM).copy()
-    ).to(device, non_blocking=True)
+    )
     t_mask = torch.from_numpy(
         np.frombuffer(b_mask, dtype=np.bool_).reshape(n_envs, lc_sim.N_ACTIONS).copy()
-    ).to(device, non_blocking=True)
+    )
+    if device.type == "cuda":
+        t_tok = t_tok.pin_memory().to(device, dtype=tok_dtype, non_blocking=True)
+        t_id = t_id.pin_memory().to(device, non_blocking=True)
+        t_gf = t_gf.pin_memory().to(device, non_blocking=True)
+        t_mask = t_mask.pin_memory().to(device, non_blocking=True)
+    else:
+        t_tok = t_tok.to(device, dtype=tok_dtype)
     return t_tok, t_id, t_gf, t_mask
 
 
+def _sample_actions(logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fast Categorical sampling without validate_args host/device syncs."""
+    logp_all = F.log_softmax(logits.float(), dim=-1)
+    probs = logp_all.exp()
+    acts = torch.multinomial(probs, 1).squeeze(-1)
+    chosen_logp = logp_all.gather(-1, acts.unsqueeze(-1)).squeeze(-1)
+    return acts, chosen_logp
+
+
 def evaluate_vs_heuristic(
-    model: LCTransformerNet,
+    model: nn.Module,
     dex: lc_sim.Dex,
     val_teams: list[list[dict[str, Any]]],
     device: torch.device,
@@ -80,7 +101,7 @@ def evaluate_vs_heuristic(
     model.eval()
     wins = 0
     finished = 0
-    with torch.no_grad():
+    with torch.inference_mode():
         for _ in range(90):
             t_tok, t_id, t_gf, t_mask = bytes_to_tensors(env.observe_bytes(side=0, hidden=True), n_envs, device)
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
@@ -123,8 +144,17 @@ def _compute_gae(
     return adv, ret_01
 
 
-def _cpu_state_dict(module: LCTransformerNet) -> dict[str, torch.Tensor]:
+def _cpu_state_dict(module: nn.Module) -> dict[str, torch.Tensor]:
     return {k: v.detach().cpu().clone() for k, v in module.state_dict().items()}
+
+
+def _make_adamw(model: nn.Module, lr: float, device: torch.device) -> torch.optim.Optimizer:
+    if device.type == "cuda":
+        try:
+            return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, fused=True)
+        except Exception:
+            pass
+    return torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
 
 
 def _save_train_state(
@@ -161,8 +191,8 @@ def train_ppo(
     n_envs: int = 32,
     rollout_steps: int = 16,
     updates: int = 100,
-    ppo_epochs: int = 3,
-    minibatch_size: int = 512,
+    ppo_epochs: int = 1,
+    minibatch_size: int = 4096,
     lr: float = 1.5e-4,
     gamma: float = 0.99,
     gae_lambda: float = 0.95,
@@ -170,8 +200,8 @@ def train_ppo(
     kl_coef: float = 0.04,
     luck_coef: float = 0.25,
     aux_coef: float = 0.30,
-    save_every: int = 25,
-    eval_every: int = 25,
+    save_every: int = 20,
+    eval_every: int = 20,
     eval_games: int = 64,
     resume: bool = False,
     init_ckpt: Path | None = None,
@@ -179,6 +209,7 @@ def train_ppo(
     team_pool: Path | None = None,
     device_str: str | None = None,
     use_amp: bool | None = None,
+    use_compile: bool = False,
     compact: bool = False,
     seed: int = 42,
 ) -> Path:
@@ -192,6 +223,7 @@ def train_ppo(
 
     amp_enabled = (device.type == "cuda") if use_amp is None else (use_amp and device.type == "cuda")
     amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+    tok_buf_dtype = torch.bfloat16 if (amp_enabled and amp_dtype == torch.bfloat16) else torch.float32
     use_scaler = amp_enabled and (amp_dtype == torch.float16)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
@@ -207,33 +239,41 @@ def train_ppo(
 
     if resume and state_path.exists():
         st = torch.load(state_path, map_location=device, weights_only=False)
-        model = LCTransformerNet(**st["cfg"]).to(device)
-        model.load_state_dict(st["model_state"])
+        raw_model = LCTransformerNet(**st["cfg"]).to(device)
+        raw_model.load_state_dict(st["model_state"])
         anchor_model = LCTransformerNet(**st["cfg"]).to(device)
         anchor_model.load_state_dict(st["anchor_state"])
+        _disable_dropout(raw_model)
+        _disable_dropout(anchor_model)
         anchor_model.eval()
         for p in anchor_model.parameters():
             p.requires_grad_(False)
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-        opt.load_state_dict(st["opt_state"])
+        opt = _make_adamw(raw_model, lr=lr, device=device)
+        try:
+            opt.load_state_dict(st["opt_state"])
+        except Exception:
+            opt = torch.optim.AdamW(raw_model.parameters(), lr=lr, weight_decay=1e-4)
+            opt.load_state_dict(st["opt_state"])
         past_pool = []
         for sd in st.get("past_pool", []):
             pm = LCTransformerNet(**st["cfg"]).to(device).eval()
             pm.load_state_dict(sd)
+            _disable_dropout(pm)
             for p in pm.parameters():
                 p.requires_grad_(False)
             past_pool.append(pm)
         if not past_pool:
-            past_pool = [copy.deepcopy(model).eval()]
+            past_pool = [copy.deepcopy(raw_model).eval()]
         hof_pool = []
         for sd in st.get("hof_pool", []):
             hm = LCTransformerNet(**st["cfg"]).to(device).eval()
             hm.load_state_dict(sd)
+            _disable_dropout(hm)
             for p in hm.parameters():
                 p.requires_grad_(False)
             hof_pool.append(hm)
         if not hof_pool:
-            hof_pool = [copy.deepcopy(model).eval()]
+            hof_pool = [copy.deepcopy(raw_model).eval()]
         start_upd = int(st["upd"]) + 1
         best_val_wr = float(st.get("best_val_wr", -1.0))
         plateau_strikes = int(st.get("plateau_strikes", 0))
@@ -242,7 +282,7 @@ def train_ppo(
         print(
             f"[ppo:{fmt}] resumed from {state_path} at upd={start_upd}/{updates} "
             f"(games={total_games}, best_val_wr={best_val_wr*100:.1f}%, n_envs={n_envs}, "
-            f"amp={amp_dtype if amp_enabled else 'off'})",
+            f"ppo_epochs={ppo_epochs}, amp={amp_dtype if amp_enabled else 'off'})",
             flush=True,
         )
         if start_upd > updates:
@@ -250,17 +290,28 @@ def train_ppo(
             return save_path
     else:
         if init_ckpt and init_ckpt.exists():
-            model, _ = load_checkpoint(init_ckpt, device=device)
-            print(f"[ppo:{fmt}] initialized from {init_ckpt} ({model.num_parameters():,} params, n_envs={n_envs})", flush=True)
+            raw_model, _ = load_checkpoint(init_ckpt, device=device)
+            print(f"[ppo:{fmt}] initialized from {init_ckpt} ({raw_model.num_parameters():,} params, n_envs={n_envs})", flush=True)
         else:
-            model = build_model(dex, compact=compact).to(device)
-            print(f"[ppo:{fmt}] initialized fresh model ({model.num_parameters():,} params, n_envs={n_envs})", flush=True)
-        anchor_model = copy.deepcopy(model).eval()
+            raw_model = build_model(dex, compact=compact).to(device)
+            print(f"[ppo:{fmt}] initialized fresh model ({raw_model.num_parameters():,} params, n_envs={n_envs})", flush=True)
+        _disable_dropout(raw_model)
+        anchor_model = copy.deepcopy(raw_model).eval()
         for p in anchor_model.parameters():
             p.requires_grad_(False)
-        past_pool = [copy.deepcopy(model).eval()]
-        hof_pool = [copy.deepcopy(model).eval()]
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+        past_pool = [copy.deepcopy(raw_model).eval()]
+        hof_pool = [copy.deepcopy(raw_model).eval()]
+        opt = _make_adamw(raw_model, lr=lr, device=device)
+
+    # Optionally compile forward/backward graph (ALWAYS save/EMA from raw_model!)
+    exec_model: nn.Module = raw_model
+    if use_compile and device.type == "cuda":
+        try:
+            exec_model = torch.compile(raw_model, mode="default")
+            print(f"[ppo:{fmt}] torch.compile enabled (first update warms up kernels)", flush=True)
+        except Exception as exc:
+            print(f"[ppo:{fmt}] torch.compile unavailable ({exc}); running eager mode", flush=True)
+            exec_model = raw_model
 
     # Mix original train teams with mutated variants to prevent memorization
     aug_teams = list(train_teams)
@@ -268,6 +319,27 @@ def train_ppo(
         aug_teams.append(mutate_team(rng.choice(train_teams), train_teams, rng))
 
     env = lc_sim.VecSelfPlayEnv(dex, aug_teams, n_envs=n_envs, seed=seed + start_upd)
+    T = rollout_steps
+    N = n_envs
+
+    # Preallocated contiguous GPU rollout buffers (zero torch.cat reallocs!)
+    buf_tok = torch.empty((2, T, N, lc_sim.N_TOKENS, lc_sim.TOKEN_DIM), dtype=tok_buf_dtype, device=device)
+    buf_id = torch.empty((2, T, N, lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN), dtype=torch.int32, device=device)
+    buf_gf = torch.empty((2, T, N, lc_sim.GLOBAL_DIM), dtype=torch.float32, device=device)
+    buf_mask = torch.empty((2, T, N, lc_sim.N_ACTIONS), dtype=torch.bool, device=device)
+    buf_act = torch.empty((2, T, N), dtype=torch.long, device=device)
+    buf_opp = torch.empty((2, T, N), dtype=torch.long, device=device)
+    buf_logp = torch.empty((2, T, N), dtype=torch.float32, device=device)
+    buf_val = torch.empty((2, T, N), dtype=torch.float32, device=device)
+    buf_rew = torch.empty((T, N), dtype=torch.float32, device=device)
+    buf_luck = torch.empty((T, N), dtype=torch.float32, device=device)
+    buf_done = torch.empty((T, N), dtype=torch.float32, device=device)
+
+    # Initial dual-side observation (subsequent steps come from fused step_and_observe_both_bytes!)
+    raw0, raw1 = env.observe_both_bytes(hidden=True)
+    cur_tok0, cur_id0, cur_gf0, cur_m0 = bytes_to_tensors(raw0, N, device, tok_dtype=tok_buf_dtype)
+    cur_tok1, cur_id1, cur_gf1, cur_m1 = bytes_to_tensors(raw1, N, device, tok_dtype=tok_buf_dtype)
+
     session_start = time.perf_counter()
     session_games = 0
 
@@ -275,7 +347,7 @@ def train_ppo(
         # Pick opponent policy from League (50% self, 30% past, 20% HoF)
         roll = rng.random()
         if roll < 0.50:
-            opp_model = model
+            opp_model: nn.Module = exec_model
             opp_tag = "self"
             is_self = True
         elif roll < 0.80 and past_pool:
@@ -283,135 +355,118 @@ def train_ppo(
             opp_tag = "past"
             is_self = False
         else:
-            opp_model = rng.choice(hof_pool) if hof_pool else model
+            opp_model = rng.choice(hof_pool) if hof_pool else exec_model
             opp_tag = "hof"
             is_self = False
 
-        # Side 0 buffers
-        b_tok0, b_id0, b_gf0, b_mask0 = [], [], [], []
-        b_act0, b_opp0, b_logp0, b_val0 = [], [], [], []
-        # Side 1 buffers (used when is_self=True for 2x samples/game!)
-        b_tok1, b_id1, b_gf1, b_mask1 = [], [], [], []
-        b_act1, b_opp1, b_logp1, b_val1 = [], [], [], []
-        # Shared step outcomes (from side 0 perspective)
-        b_rew, b_luck, b_done = [], [], []
-
-        model.eval()
-        with torch.no_grad():
-            for _ in range(rollout_steps):
-                raw0, raw1 = env.observe_both_bytes(hidden=True)
-                t_tok0, t_id0, t_gf0, t_m0 = bytes_to_tensors(raw0, n_envs, device)
-                t_tok1, t_id1, t_gf1, t_m1 = bytes_to_tensors(raw1, n_envs, device)
+        exec_model.eval()
+        with torch.inference_mode():
+            for t in range(T):
+                buf_tok[0, t].copy_(cur_tok0)
+                buf_id[0, t].copy_(cur_id0)
+                buf_gf[0, t].copy_(cur_gf0)
+                buf_mask[0, t].copy_(cur_m0)
 
                 if is_self:
-                    # Single batched [2*N] GPU forward pass for both sides!
-                    cat_tok = torch.cat([t_tok0, t_tok1], dim=0)
-                    cat_id = torch.cat([t_id0, t_id1], dim=0)
-                    cat_gf = torch.cat([t_gf0, t_gf1], dim=0)
-                    cat_m = torch.cat([t_m0, t_m1], dim=0)
-                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                        out_both = model(cat_tok, cat_id, cat_gf, cat_m)
-                    probs_both = F.softmax(out_both["policy_logits"], dim=-1)
-                    dist_both = torch.distributions.Categorical(probs=probs_both)
-                    acts_both = dist_both.sample()
-                    logps_both = dist_both.log_prob(acts_both)
-                    vals_both = out_both["value"]
+                    buf_tok[1, t].copy_(cur_tok1)
+                    buf_id[1, t].copy_(cur_id1)
+                    buf_gf[1, t].copy_(cur_gf1)
+                    buf_mask[1, t].copy_(cur_m1)
 
-                    a0, a1 = acts_both[:n_envs], acts_both[n_envs:]
-                    logp0, logp1 = logps_both[:n_envs], logps_both[n_envs:]
-                    val0, val1 = vals_both[:n_envs], vals_both[n_envs:]
+                    cat_tok = torch.cat([cur_tok0, cur_tok1], dim=0)
+                    cat_id = torch.cat([cur_id0, cur_id1], dim=0)
+                    cat_gf = torch.cat([cur_gf0, cur_gf1], dim=0)
+                    cat_m = torch.cat([cur_m0, cur_m1], dim=0)
+                    with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                        out_both = exec_model(cat_tok, cat_id, cat_gf, cat_m)
+                    acts_both, logps_both = _sample_actions(out_both["policy_logits"])
+                    vals_both = out_both["value"]
+                    a0, a1 = acts_both[:N], acts_both[N:]
+                    buf_logp[0, t].copy_(logps_both[:N])
+                    buf_logp[1, t].copy_(logps_both[N:])
+                    buf_val[0, t].copy_(vals_both[:N])
+                    buf_val[1, t].copy_(vals_both[N:])
+                    buf_act[1, t].copy_(a1)
+                    buf_opp[1, t].copy_(a0)
                 else:
                     with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                        out0 = model(t_tok0, t_id0, t_gf0, t_m0)
-                        out1 = opp_model(t_tok1, t_id1, t_gf1, t_m1)
-                    probs0 = F.softmax(out0["policy_logits"], dim=-1)
-                    dist0 = torch.distributions.Categorical(probs=probs0)
-                    a0 = dist0.sample()
-                    logp0 = dist0.log_prob(a0)
-                    val0 = out0["value"]
+                        out0 = exec_model(cur_tok0, cur_id0, cur_gf0, cur_m0)
+                        out1 = opp_model(cur_tok1, cur_id1, cur_gf1, cur_m1)
+                    a0, logp0 = _sample_actions(out0["policy_logits"])
+                    a1, _ = _sample_actions(out1["policy_logits"])
+                    buf_logp[0, t].copy_(logp0)
+                    buf_val[0, t].copy_(out0["value"])
 
-                    probs1 = F.softmax(out1["policy_logits"], dim=-1)
-                    a1 = torch.distributions.Categorical(probs=probs1).sample()
+                buf_act[0, t].copy_(a0)
+                buf_opp[0, t].copy_(a1)
 
-                rewards, lucks, dones, _ = env.step_all(a0.cpu().tolist(), a1.cpu().tolist(), auto_reset=True)
-                finished_now = sum(1 for d in dones if d)
-                total_games += finished_now
-                session_games += finished_now
+                # Fused Rust step + dual-side encode in a single Rayon parallel pass!
+                rewards, lucks, dones, fin_now, next_raw0, next_raw1 = env.step_and_observe_both_bytes(
+                    a0.cpu().tolist(), a1.cpu().tolist(), auto_reset=True, hidden=True
+                )
+                total_games += fin_now
+                session_games += fin_now
 
-                b_tok0.append(t_tok0)
-                b_id0.append(t_id0)
-                b_gf0.append(t_gf0)
-                b_mask0.append(t_m0)
-                b_act0.append(a0)
-                b_opp0.append(a1)
-                b_logp0.append(logp0)
-                b_val0.append(val0)
+                buf_rew[t].copy_(torch.tensor(rewards, dtype=torch.float32))
+                buf_luck[t].copy_(torch.tensor(lucks, dtype=torch.float32))
+                buf_done[t].copy_(torch.tensor(dones, dtype=torch.float32))
 
-                if is_self:
-                    b_tok1.append(t_tok1)
-                    b_id1.append(t_id1)
-                    b_gf1.append(t_gf1)
-                    b_mask1.append(t_m1)
-                    b_act1.append(a1)
-                    b_opp1.append(a0)
-                    b_logp1.append(logp1)
-                    b_val1.append(val1)
+                cur_tok0, cur_id0, cur_gf0, cur_m0 = bytes_to_tensors(next_raw0, N, device, tok_dtype=tok_buf_dtype)
+                cur_tok1, cur_id1, cur_gf1, cur_m1 = bytes_to_tensors(next_raw1, N, device, tok_dtype=tok_buf_dtype)
 
-                b_rew.append(torch.tensor(rewards, dtype=torch.float32, device=device))
-                b_luck.append(torch.tensor(lucks, dtype=torch.float32, device=device))
-                b_done.append(torch.tensor(dones, dtype=torch.float32, device=device))
-
-            # Bootstrap value(s)
+            # Bootstrap value(s) using already-encoded cur_tok0 / cur_tok1!
             if is_self:
-                raw_n0, raw_n1 = env.observe_both_bytes(hidden=True)
-                tn0, idn0, gfn0, mn0 = bytes_to_tensors(raw_n0, n_envs, device)
-                tn1, idn1, gfn1, mn1 = bytes_to_tensors(raw_n1, n_envs, device)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                    last_both = model(
-                        torch.cat([tn0, tn1], dim=0),
-                        torch.cat([idn0, idn1], dim=0),
-                        torch.cat([gfn0, gfn1], dim=0),
-                        torch.cat([mn0, mn1], dim=0),
+                    last_both = exec_model(
+                        torch.cat([cur_tok0, cur_tok1], dim=0),
+                        torch.cat([cur_id0, cur_id1], dim=0),
+                        torch.cat([cur_gf0, cur_gf1], dim=0),
+                        torch.cat([cur_m0, cur_m1], dim=0),
                     )["value"]
-                last_v0, last_v1 = last_both[:n_envs], last_both[n_envs:]
+                last_v0, last_v1 = last_both[:N], last_both[N:]
             else:
-                tn0, idn0, gfn0, mn0 = bytes_to_tensors(env.observe_bytes(side=0, hidden=True), n_envs, device)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                    last_v0 = model(tn0, idn0, gfn0, mn0)["value"]
+                    last_v0 = exec_model(cur_tok0, cur_id0, cur_gf0, cur_m0)["value"]
 
-        # Luck-adjusted GAE (computed separately per side so time-series never mix!)
-        rews = torch.stack(b_rew)
-        lucks = torch.stack(b_luck)
-        dones_t = torch.stack(b_done)
-        adv0, ret0 = _compute_gae(torch.stack(b_val0), rews, lucks, dones_t, last_v0, gamma, gae_lambda, luck_coef)
-
+        # Luck-adjusted GAE separately per side (zero time-series mixing!)
+        adv0, ret0 = _compute_gae(buf_val[0], buf_rew, buf_luck, buf_done, last_v0, gamma, gae_lambda, luck_coef)
         if is_self:
-            adv1, ret1 = _compute_gae(torch.stack(b_val1), -rews, -lucks, dones_t, last_v1, gamma, gae_lambda, luck_coef)
-            F_tok = torch.cat(b_tok0 + b_tok1, dim=0)
-            F_id = torch.cat(b_id0 + b_id1, dim=0)
-            F_gf = torch.cat(b_gf0 + b_gf1, dim=0)
-            F_mask = torch.cat(b_mask0 + b_mask1, dim=0)
-            F_act = torch.cat(b_act0 + b_act1, dim=0)
-            F_opp = torch.cat(b_opp0 + b_opp1, dim=0)
-            F_old_logp = torch.cat(b_logp0 + b_logp1, dim=0)
+            adv1, ret1 = _compute_gae(buf_val[1], -buf_rew, -buf_luck, buf_done, last_v1, gamma, gae_lambda, luck_coef)
+            n_samples = 2 * T * N
+            F_tok = buf_tok.reshape(n_samples, lc_sim.N_TOKENS, lc_sim.TOKEN_DIM)
+            F_id = buf_id.reshape(n_samples, lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN)
+            F_gf = buf_gf.reshape(n_samples, lc_sim.GLOBAL_DIM)
+            F_mask = buf_mask.reshape(n_samples, lc_sim.N_ACTIONS)
+            F_act = buf_act.reshape(n_samples)
+            F_opp = buf_opp.reshape(n_samples)
+            F_old_logp = buf_logp.reshape(n_samples)
             F_ret = torch.cat([ret0.reshape(-1), ret1.reshape(-1)], dim=0)
             adv_flat = torch.cat([adv0.reshape(-1), adv1.reshape(-1)], dim=0)
         else:
-            F_tok = torch.cat(b_tok0, dim=0)
-            F_id = torch.cat(b_id0, dim=0)
-            F_gf = torch.cat(b_gf0, dim=0)
-            F_mask = torch.cat(b_mask0, dim=0)
-            F_act = torch.cat(b_act0, dim=0)
-            F_opp = torch.cat(b_opp0, dim=0)
-            F_old_logp = torch.cat(b_logp0, dim=0)
+            n_samples = T * N
+            F_tok = buf_tok[0].reshape(n_samples, lc_sim.N_TOKENS, lc_sim.TOKEN_DIM)
+            F_id = buf_id[0].reshape(n_samples, lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN)
+            F_gf = buf_gf[0].reshape(n_samples, lc_sim.GLOBAL_DIM)
+            F_mask = buf_mask[0].reshape(n_samples, lc_sim.N_ACTIONS)
+            F_act = buf_act[0].reshape(n_samples)
+            F_opp = buf_opp[0].reshape(n_samples)
+            F_old_logp = buf_logp[0].reshape(n_samples)
             F_ret = ret0.reshape(-1)
             adv_flat = adv0.reshape(-1)
 
         adv_flat = (adv_flat - adv_flat.mean()) / (adv_flat.std() + 1e-6)
-        n_samples = F_tok.shape[0]
         mb = min(max(1, minibatch_size), n_samples)
 
-        model.train()
+        # Precompute KL anchor_probs ONCE per update (eliminates redundant anchor passes across PPO epochs!)
+        F_anchor_probs = torch.empty((n_samples, lc_sim.N_ACTIONS), dtype=torch.float32, device=device)
+        with torch.inference_mode():
+            for s in range(0, n_samples, mb):
+                e = min(s + mb, n_samples)
+                with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                    a_logits = anchor_model(F_tok[s:e], F_id[s:e], F_gf[s:e], F_mask[s:e])["policy_logits"]
+                F_anchor_probs[s:e].copy_(F.softmax(a_logits, dim=-1))
+
+        exec_model.train()
         last_loss = 0.0
         last_kl = 0.0
         for _ep in range(max(1, ppo_epochs)):
@@ -420,45 +475,41 @@ def train_ppo(
                 idx = perm[s:s + mb]
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                    out = model(F_tok[idx], F_id[idx], F_gf[idx], F_mask[idx])
-                    dist = torch.distributions.Categorical(logits=out["policy_logits"])
-                    new_logp = dist.log_prob(F_act[idx])
+                    out = exec_model(F_tok[idx], F_id[idx], F_gf[idx], F_mask[idx])
+                    cur_log_probs = F.log_softmax(out["policy_logits"], dim=-1)
+                    new_logp = cur_log_probs.gather(-1, F_act[idx].unsqueeze(-1)).squeeze(-1)
                     ratio = torch.exp((new_logp - F_old_logp[idx]).clamp(-10.0, 10.0))
                     surr1 = ratio * adv_flat[idx]
                     surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_flat[idx]
                     loss_pi = -torch.min(surr1, surr2).mean()
 
                     # HL-Gauss value loss
-                    v_tgt = hl_gauss_targets(F_ret[idx], n_bins=model.n_bins)
+                    v_tgt = hl_gauss_targets(F_ret[idx], n_bins=raw_model.n_bins)
                     loss_v = -(v_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(dim=-1).mean()
 
-                    # KL penalty anchor to imitation / EMA target
-                    with torch.no_grad():
-                        anchor_logits = anchor_model(F_tok[idx], F_id[idx], F_gf[idx], F_mask[idx])["policy_logits"]
-                        anchor_probs = F.softmax(anchor_logits, dim=-1)
-                    cur_log_probs = F.log_softmax(out["policy_logits"], dim=-1)
-                    loss_kl = F.kl_div(cur_log_probs, anchor_probs, reduction="batchmean")
+                    # Precomputed KL penalty anchor
+                    loss_kl = F.kl_div(cur_log_probs, F_anchor_probs[idx], reduction="batchmean")
 
                     # Auxiliary losses (opp action, remaining turns)
                     loss_opp = F.cross_entropy(out["opp_policy_logits"], F_opp[idx])
                     loss_turns = F.mse_loss(out["aux_turns"].squeeze(-1), F_gf[idx, 1])
                     loss_aux = loss_opp + 0.5 * loss_turns
 
-                    ent = dist.entropy().mean()
+                    ent = -(cur_log_probs.exp() * cur_log_probs.clamp(min=-100.0)).sum(dim=-1).mean()
                     loss = loss_pi + 0.5 * loss_v + kl_coef * loss_kl + aux_coef * loss_aux - 0.01 * ent
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
                 scaler.step(opt)
                 scaler.update()
 
                 last_loss = float(loss.item())
                 last_kl = float(loss_kl.item())
 
-        # Slow EMA update of anchor network
+        # Slow EMA update on raw_model (clean uncompiled weights)
         with torch.no_grad():
-            for pa, pm in zip(anchor_model.parameters(), model.parameters()):
+            for pa, pm in zip(anchor_model.parameters(), raw_model.parameters()):
                 pa.mul_(0.995).add_(pm, alpha=0.005)
 
         do_eval = (upd == start_upd) or (upd % max(1, eval_every) == 0) or (upd == updates)
@@ -466,7 +517,7 @@ def train_ppo(
             elapsed = max(time.perf_counter() - session_start, 1e-6)
             gps = session_games / elapsed
             wr = evaluate_vs_heuristic(
-                model, dex, val_teams, device,
+                raw_model, dex, val_teams, device,
                 n_games=eval_games,
                 amp_enabled=amp_enabled,
                 amp_dtype=amp_dtype,
@@ -488,11 +539,11 @@ def train_ppo(
             if wr > best_val_wr:
                 best_val_wr = wr
                 plateau_strikes = 0
-                hof_pool.append(copy.deepcopy(model).eval())
+                hof_pool.append(copy.deepcopy(raw_model).eval())
                 if len(hof_pool) > 4:
                     hof_pool.pop(0)
                 save_checkpoint(
-                    model,
+                    raw_model,
                     best_path,
                     meta={"format": fmt, "stage": "ppo_best", "updates": upd, "games": total_games, "best_val_wr": round(best_val_wr, 4)},
                 )
@@ -503,19 +554,19 @@ def train_ppo(
                         pg["lr"] *= 0.5
                     plateau_strikes = 0
                     print(f"[ppo:{fmt}] plateau detected -> halved LR to {opt.param_groups[0]['lr']:.2e}", flush=True)
-            past_pool.append(copy.deepcopy(model).eval())
+            past_pool.append(copy.deepcopy(raw_model).eval())
             if len(past_pool) > 4:
                 past_pool.pop(0)
 
         do_save = (upd % max(1, save_every) == 0) or (upd == updates)
         if do_save:
             save_checkpoint(
-                model,
+                raw_model,
                 save_path,
                 meta={"format": fmt, "stage": "ppo", "updates": upd, "games": total_games, "best_val_wr": round(best_val_wr, 4)},
             )
             _save_train_state(
-                state_path, model, anchor_model, opt, past_pool, hof_pool,
+                state_path, raw_model, anchor_model, opt, past_pool, hof_pool,
                 upd, best_val_wr, plateau_strikes, total_games, history,
             )
 
@@ -528,11 +579,11 @@ def main() -> int:
     ap.add_argument("--n-envs", type=int, default=64)
     ap.add_argument("--rollout-steps", type=int, default=32)
     ap.add_argument("--updates", type=int, default=500)
-    ap.add_argument("--ppo-epochs", type=int, default=3)
-    ap.add_argument("--minibatch-size", type=int, default=512)
+    ap.add_argument("--ppo-epochs", type=int, default=1)
+    ap.add_argument("--minibatch-size", type=int, default=4096)
     ap.add_argument("--lr", type=float, default=1.5e-4)
-    ap.add_argument("--save-every", type=int, default=25)
-    ap.add_argument("--eval-every", type=int, default=25)
+    ap.add_argument("--save-every", type=int, default=20)
+    ap.add_argument("--eval-every", type=int, default=20)
     ap.add_argument("--eval-games", type=int, default=64)
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--init-ckpt", type=Path, default=None)
@@ -541,6 +592,7 @@ def main() -> int:
     ap.add_argument("--device", default=None)
     ap.add_argument("--amp", action="store_true", default=None)
     ap.add_argument("--no-amp", action="store_true")
+    ap.add_argument("--compile", action="store_true")
     ap.add_argument("--compact", action="store_true")
     ap.add_argument("--smoke-test", action="store_true")
     args = ap.parse_args()
@@ -563,6 +615,7 @@ def main() -> int:
             team_pool=args.team_pool,
             device_str="cpu",
             use_amp=False,
+            use_compile=False,
         )
     else:
         p = train_ppo(
@@ -582,6 +635,7 @@ def main() -> int:
             team_pool=args.team_pool,
             device_str=args.device,
             use_amp=use_amp,
+            use_compile=args.compile,
             compact=args.compact,
         )
     print(f"Saved PPO checkpoint: {p}", flush=True)

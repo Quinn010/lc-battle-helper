@@ -111,7 +111,9 @@ class LCTransformerNet(nn.Module):
         global_feats: torch.Tensor,
         action_mask: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
-        # Clamp IDs safely against vocab size
+        # Clamp IDs safely against vocab size (accept int32 or int64)
+        if token_ids.dtype != torch.long:
+            token_ids = token_ids.long()
         s_id = token_ids[..., 0].clamp(0, self.cfg["num_species"])
         a_id = token_ids[..., 1].clamp(0, self.cfg["num_abilities"])
         i_id = token_ids[..., 2].clamp(0, self.cfg["num_items"])

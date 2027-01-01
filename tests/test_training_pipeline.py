@@ -191,3 +191,17 @@ def test_observe_bytes_exact_and_faster():
     dt_bytes = time.perf_counter() - t1
     print(f"\n[bench] observe list={dt_list*1000:.1f}ms vs observe_bytes={dt_bytes*1000:.1f}ms ({dt_list/max(dt_bytes,1e-6):.1f}x faster)")
     assert dt_bytes < dt_list
+
+    # Verify & benchmark fused step_and_observe_both_bytes (N=1024, 32 steps)
+    env_big = lc_sim.VecSelfPlayEnv(dex, train_teams, n_envs=1024, seed=42)
+    a0 = [0] * 1024
+    a1 = [0] * 1024
+    t2 = time.perf_counter()
+    for _ in range(32):
+        rew, luck, done, fin, r0, r1 = env_big.step_and_observe_both_bytes(a0, a1, auto_reset=True, hidden=True)
+    dt_fused = time.perf_counter() - t2
+    assert len(rew) == 1024 and len(luck) == 1024 and len(done) == 1024
+    assert isinstance(fin, int)
+    assert len(r0[0]) == 1024 * lc_sim.N_TOKENS * lc_sim.TOKEN_DIM * 4
+    assert len(r1[1]) == 1024 * lc_sim.N_TOKENS * lc_sim.N_IDS_PER_TOKEN * 4
+    print(f"[bench] 32x fused step_and_observe_both_bytes (N=1024): {dt_fused*1000:.1f}ms ({dt_fused/32*1000:.2f} ms/step)")

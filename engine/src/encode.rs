@@ -1,6 +1,6 @@
 use crate::battle::{Battle, Pokemon, N_ACTIONS};
 use crate::damage::calc_damage_rolls;
-use crate::dex::{to_id, Category, Dex, ATK, DEF, HP, SPA, SPD, SPE};
+use crate::dex::{Category, Dex, ATK, DEF, HP, SPA, SPD, SPE};
 
 pub const N_TOKENS: usize = 18;
 pub const TOKEN_DIM: usize = 64;
@@ -45,14 +45,14 @@ fn write_mon_token(
     }
     // Key LC item indicators (Eviolite, Oran, Berry Juice, Scarf, LO, Sash)
     if is_ours || !hidden || mon.item_revealed {
-        let it = to_id(&dex.item_names[mon.item_id as usize]);
-        out[22] = if it == "eviolite" { 1.0 } else { 0.0 };
-        out[23] = if it == "oranberry" { 1.0 } else { 0.0 };
-        out[24] = if it == "berryjuice" { 1.0 } else { 0.0 };
-        out[25] = if it == "choicescarf" { 1.0 } else { 0.0 };
-        out[26] = if it == "lifeorb" { 1.0 } else { 0.0 };
-        out[27] = if it == "focussash" { 1.0 } else { 0.0 };
-        out[28] = if it == "choiceband" || it == "choicespecs" { 1.0 } else { 0.0 };
+        let fl = dex.item_flag(mon.item_id);
+        out[22] = if (fl & 1) != 0 { 1.0 } else { 0.0 };  // eviolite
+        out[23] = if (fl & 2) != 0 { 1.0 } else { 0.0 };  // oranberry
+        out[24] = if (fl & 4) != 0 { 1.0 } else { 0.0 };  // berryjuice
+        out[25] = if (fl & 8) != 0 { 1.0 } else { 0.0 };  // choicescarf
+        out[26] = if (fl & 16) != 0 { 1.0 } else { 0.0 }; // lifeorb
+        out[27] = if (fl & 32) != 0 { 1.0 } else { 0.0 }; // focussash
+        out[28] = if (fl & 64) != 0 { 1.0 } else { 0.0 }; // choiceband | choicespecs
     }
     // Volatiles
     out[29] = if mon.sub_hp > 0 { 1.0 } else { 0.0 };
@@ -238,7 +238,7 @@ pub fn heuristic_value(battle: &Battle, side: usize, dex: &Dex) -> f32 {
             // Base alive + HP value
             let mut mval = 1.15 + 0.95 * hp_frac;
             // Valuable LC items still intact
-            let it = to_id(&dex.item_names[p.item_id as usize]);
+            let it = dex.item_key(p.item_id);
             if it == "eviolite" { mval += 0.16 * hp_frac; }
             else if it == "berryjuice" { mval += 0.22; }
             else if it == "oranberry" { mval += 0.14; }

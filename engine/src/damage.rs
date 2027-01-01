@@ -1,4 +1,4 @@
-use crate::dex::{to_id, Category, Dex, ATK, DEF, HP, SPA, SPD};
+use crate::dex::{Category, Dex, ATK, DEF, HP, SPA, SPD};
 
 /// Standard Gen 3-8 stat formula.
 /// For LC, level = 5. Supports arbitrary IVs (e.g. 0 HP IV for 19 HP Life Orb, 30 IV for Hidden Power).
@@ -154,31 +154,15 @@ pub fn calc_damage_rolls(
 
     let gen = dex.gen;
     let mv_key = mv.key.as_str();
-    let att_ab = if (att.ability_id as usize) < dex.ability_names.len() {
-        to_id(&dex.ability_names[att.ability_id as usize])
-    } else {
-        String::new()
-    };
-    let mut dfn_ab = if (dfn.ability_id as usize) < dex.ability_names.len() {
-        to_id(&dex.ability_names[dfn.ability_id as usize])
-    } else {
-        String::new()
-    };
-    let att_it = if (att.item_id as usize) < dex.item_names.len() {
-        to_id(&dex.item_names[att.item_id as usize])
-    } else {
-        String::new()
-    };
-    let dfn_it = if (dfn.item_id as usize) < dex.item_names.len() {
-        to_id(&dex.item_names[dfn.item_id as usize])
-    } else {
-        String::new()
-    };
+    let att_ab = dex.ability_key(att.ability_id);
+    let mut dfn_ab = dex.ability_key(dfn.ability_id);
+    let att_it = dex.item_key(att.item_id);
+    let dfn_it = dex.item_key(dfn.item_id);
 
     // Mold Breaker / Teravolt / Turboblaze ignores standard defensive abilities
-    if matches!(att_ab.as_str(), "moldbreaker" | "teravolt" | "turboblaze") || mv.ignore_ability {
+    if matches!(att_ab, "moldbreaker" | "teravolt" | "turboblaze") || mv.ignore_ability {
         if matches!(
-            dfn_ab.as_str(),
+            dfn_ab,
             "levitate"
                 | "thickfat"
                 | "heatproof"
@@ -203,7 +187,7 @@ pub fn calc_damage_rolls(
                 | "fluffy"
                 | "waterbubble"
         ) {
-            dfn_ab.clear();
+            dfn_ab = "";
         }
     }
 
@@ -215,7 +199,7 @@ pub fn calc_damage_rolls(
             mv.fixed_damage
         };
         let eff = dex.type_eff(mv.move_type, dfn.types);
-        if eff == 0.0 && !matches!(att_ab.as_str(), "scrappy") {
+        if eff == 0.0 && !matches!(att_ab, "scrappy") {
             return [0; 16];
         }
         return [dmg; 16];
@@ -226,7 +210,7 @@ pub fn calc_damage_rolls(
     let normal_tid = dex.type_id("normal");
     let mut ate_boost = false;
     if Some(move_type) == normal_tid {
-        match att_ab.as_str() {
+        match att_ab {
             "pixilate" if gen >= 6 => {
                 if let Some(t) = dex.type_id("fairy") { move_type = t; ate_boost = true; }
             }
@@ -239,11 +223,7 @@ pub fn calc_damage_rolls(
             _ => {}
         }
     }
-    let mv_type_key = if (move_type as usize) < dex.type_names.len() {
-        to_id(&dex.type_names[move_type as usize])
-    } else {
-        String::new()
-    };
+    let mv_type_key = dex.type_key(move_type);
 
     // Type immunity check (including Scrappy)
     let mut eff = dex.type_eff(move_type, dfn.types);
@@ -266,13 +246,13 @@ pub fn calc_damage_rolls(
     if mv_type_key == "ground" && dfn_ab == "levitate" && dfn_it != "ironball" {
         return [0; 16];
     }
-    if mv_type_key == "water" && matches!(dfn_ab.as_str(), "waterabsorb" | "dryskin") {
+    if mv_type_key == "water" && matches!(dfn_ab, "waterabsorb" | "dryskin") {
         return [0; 16];
     }
     if mv_type_key == "water" && gen >= 5 && dfn_ab == "stormdrain" {
         return [0; 16];
     }
-    if mv_type_key == "electric" && matches!(dfn_ab.as_str(), "voltabsorb" | "motordrive") {
+    if mv_type_key == "electric" && matches!(dfn_ab, "voltabsorb" | "motordrive") {
         return [0; 16];
     }
     if mv_type_key == "electric" && gen >= 5 && dfn_ab == "lightningrod" {
@@ -334,7 +314,7 @@ pub fn calc_damage_rolls(
         }
     }
 
-    let is_crit = field.is_crit && !matches!(dfn_ab.as_str(), "battlearmor" | "shellarmor");
+    let is_crit = field.is_crit && !matches!(dfn_ab, "battlearmor" | "shellarmor");
     let is_phys = mv.category == Category::Physical;
 
     // Select offensive / defensive stat indices
@@ -400,7 +380,7 @@ pub fn calc_damage_rolls(
         let mut atk_stat = if gen == 3 {
             // Gen 3 (ADV): Huge Power, type-boosting items, Choice Band, Thick Fat, Hustle/Guts apply BEFORE stat boost
             let mut at = att.stats[off_idx] as u32;
-            if is_phys && matches!(att_ab.as_str(), "hugepower" | "purepower") {
+            if is_phys && matches!(att_ab, "hugepower" | "purepower") {
                 at *= 2;
             }
             if att_it == "seaincense" && mv_type_key == "water" {
@@ -410,10 +390,10 @@ pub fn calc_damage_rolls(
             } else if is_phys && att_it == "choiceband" {
                 at = (at * 3) / 2;
             } else {
-                let sp_key = to_id(&dex.species[att.species_id as usize].name);
+                let sp_key = dex.species_key(att.species_id);
                 if att_it == "lightball" && sp_key == "pikachu" && !is_phys {
                     at *= 2;
-                } else if att_it == "thickclub" && is_phys && matches!(sp_key.as_str(), "cubone" | "marowak") {
+                } else if att_it == "thickclub" && is_phys && matches!(sp_key, "cubone" | "marowak") {
                     at *= 2;
                 }
             }
@@ -426,7 +406,7 @@ pub fn calc_damage_rolls(
             apply_boost(at, att_boost)
         } else {
             let mut at = apply_boost(att.stats[off_idx] as u32, att_boost);
-            if is_phys && matches!(att_ab.as_str(), "hugepower" | "purepower") {
+            if is_phys && matches!(att_ab, "hugepower" | "purepower") {
                 at *= 2;
             } else if is_phys && att_ab == "hustle" {
                 at = (at * 3) / 2;
@@ -446,10 +426,10 @@ pub fn calc_damage_rolls(
             } else if !is_phys && att_it == "choicespecs" {
                 at = (at * 3) / 2;
             }
-            let sp_key = to_id(&dex.species[att.species_id as usize].name);
+            let sp_key = dex.species_key(att.species_id);
             if att_it == "lightball" && sp_key == "pikachu" {
                 at *= 2;
-            } else if att_it == "thickclub" && is_phys && matches!(sp_key.as_str(), "cubone" | "marowak") {
+            } else if att_it == "thickclub" && is_phys && matches!(sp_key, "cubone" | "marowak") {
                 at *= 2;
             }
             at
@@ -471,7 +451,7 @@ pub fn calc_damage_rolls(
         if gen == 4 && field.weather == 3 && !is_phys && has_type(dfn.types, dex.type_id("rock")) {
             def_stat = (def_stat * 3) / 2;
         }
-        let dfn_sp_key = to_id(&dex.species[dfn.species_id as usize].name);
+        let dfn_sp_key = dex.species_key(dfn.species_id);
         if dfn_it == "deepseascale" && !is_phys && dfn_sp_key == "clamperl" {
             def_stat *= 2;
         } else if dfn_it == "metalpowder" && dfn_sp_key == "ditto" && is_phys {
@@ -565,7 +545,7 @@ pub fn calc_damage_rolls(
                 if tm == 2.0 { d *= 2; }
                 else if tm == 0.5 { d /= 2; }
             }
-            if eff > 1.0 && matches!(dfn_ab.as_str(), "filter" | "solidrock") {
+            if eff > 1.0 && matches!(dfn_ab, "filter" | "solidrock") {
                 d = (d * 3) / 4;
             }
             if eff > 1.0 && att_it == "expertbelt" {
@@ -606,7 +586,7 @@ pub fn calc_damage_rolls(
     if att_ab == "megalauncher" && gen >= 6 && mv.pulse {
         bp_mod = chain_mod(bp_mod, 6144);
     }
-    if att_ab == "sandforce" && field.weather == 3 && matches!(mv_type_key.as_str(), "rock" | "ground" | "steel") {
+    if att_ab == "sandforce" && field.weather == 3 && matches!(mv_type_key, "rock" | "ground" | "steel") {
         bp_mod = chain_mod(bp_mod, 5325);
     }
     if att_ab == "sheerforce" && (mv.sec_chance > 0) {
@@ -653,7 +633,7 @@ pub fn calc_damage_rolls(
     // Attack stat + modifiers
     let atk_raw = apply_boost(att.stats[off_idx] as u32, att_boost);
     let mut atk_mod: u32 = 4096;
-    if is_phys && matches!(att_ab.as_str(), "hugepower" | "purepower") {
+    if is_phys && matches!(att_ab, "hugepower" | "purepower") {
         atk_mod = chain_mod(atk_mod, 8192);
     } else if is_phys && att_ab == "hustle" {
         atk_mod = chain_mod(atk_mod, 6144);
@@ -682,10 +662,10 @@ pub fn calc_damage_rolls(
     } else if !is_phys && att_it == "choicespecs" {
         atk_mod = chain_mod(atk_mod, 6144);
     }
-    let sp_key = to_id(&dex.species[att.species_id as usize].name);
+    let sp_key = dex.species_key(att.species_id);
     if att_it == "lightball" && sp_key == "pikachu" {
         atk_mod = chain_mod(atk_mod, 8192);
-    } else if att_it == "thickclub" && is_phys && matches!(sp_key.as_str(), "cubone" | "marowak" | "marowakalola") {
+    } else if att_it == "thickclub" && is_phys && matches!(sp_key, "cubone" | "marowak" | "marowakalola") {
         atk_mod = chain_mod(atk_mod, 8192);
     }
     let atk_final = apply_mod(atk_raw, atk_mod).max(1);
@@ -707,7 +687,7 @@ pub fn calc_damage_rolls(
     } else if dfn_ab == "furcoat" && gen >= 6 && is_phys {
         def_mod = chain_mod(def_mod, 8192);
     }
-    let dfn_sp_key = to_id(&dex.species[dfn.species_id as usize].name);
+    let dfn_sp_key = dex.species_key(dfn.species_id);
     if dfn_it == "deepseascale" && !is_phys && dfn_sp_key == "clamperl" {
         def_mod = chain_mod(def_mod, 8192);
     } else if dfn_it == "metalpowder" && dfn_sp_key == "ditto" && is_phys {
@@ -747,7 +727,7 @@ pub fn calc_damage_rolls(
     if is_crit && att_ab == "sniper" {
         final_mod = chain_mod(final_mod, 6144);
     }
-    if eff > 1.0 && matches!(dfn_ab.as_str(), "filter" | "solidrock") {
+    if eff > 1.0 && matches!(dfn_ab, "filter" | "solidrock") {
         final_mod = chain_mod(final_mod, 3072);
     }
     if dfn_ab == "multiscale" && dfn.cur_hp == dfn.stats[HP] {
@@ -850,8 +830,8 @@ fn sort_types_by_precedence(types: [u8; 2], dex: &Dex) -> [u8; 2] {
     if t0 == 255 || t1 == 255 || t0 == t1 {
         return types;
     }
-    let p0 = dex.type_names.get(t0 as usize).map(|s| type_precedence(&to_id(s))).unwrap_or(99);
-    let p1 = dex.type_names.get(t1 as usize).map(|s| type_precedence(&to_id(s))).unwrap_or(99);
+    let p0 = type_precedence(dex.type_key(t0));
+    let p1 = type_precedence(dex.type_key(t1));
     if p0 > p1 {
         [t1, t0]
     } else {

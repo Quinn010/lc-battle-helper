@@ -508,6 +508,44 @@ impl PyVecSelfPlayEnv {
         py.allow_threads(|| self.inner.step_all(&acts0, &acts1, &self.dex, auto_reset))
     }
 
+    #[pyo3(signature = (acts0, acts1, auto_reset=true, hidden=true))]
+    fn step_and_observe_both_bytes(
+        &mut self,
+        py: Python<'_>,
+        acts0: Vec<u8>,
+        acts1: Vec<u8>,
+        auto_reset: bool,
+        hidden: bool,
+    ) -> (
+        Vec<f32>,
+        Vec<f32>,
+        Vec<bool>,
+        usize,
+        (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
+        (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
+    ) {
+        let (rew, luck, done, fin, b0, b1) =
+            py.allow_threads(|| self.inner.step_and_observe_both(&acts0, &acts1, &self.dex, auto_reset, hidden));
+        (
+            rew,
+            luck,
+            done,
+            fin,
+            (
+                PyBytes::new(py, slice_as_bytes(&b0.tokens)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b0.token_ids)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b0.global_feats)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b0.action_masks)).unbind(),
+            ),
+            (
+                PyBytes::new(py, slice_as_bytes(&b1.tokens)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b1.token_ids)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b1.global_feats)).unbind(),
+                PyBytes::new(py, slice_as_bytes(&b1.action_masks)).unbind(),
+            ),
+        )
+    }
+
     #[staticmethod]
     #[pyo3(signature = (dex, teams, n_games=1000, seed=42))]
     fn bench_games(dex: &PyDex, teams: &Bound<'_, PyList>, n_games: usize, seed: u64) -> PyResult<usize> {

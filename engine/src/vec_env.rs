@@ -132,6 +132,100 @@ impl VecSelfPlayEnv {
         (rewards, lucks, dones, winners)
     }
 
+    /// Fused step + dual-side observation encode in a SINGLE Rayon parallel pass
+    /// (keeps each Battle hot in L1/L2 cache and eliminates a second parallel barrier!).
+    pub fn step_and_observe_both(
+        &mut self,
+        acts0: &[u8],
+        acts1: &[u8],
+        dex: &Dex,
+        auto_reset: bool,
+        hidden: bool,
+    ) -> (Vec<f32>, Vec<f32>, Vec<bool>, usize, StepBatch, StepBatch) {
+        let pool = &self.pool;
+        let gen = self.battles.first().map(|b| b.gen).unwrap_or(4);
+        let n = self.n_envs;
+
+        let results: Vec<(f32, f32, bool, crate::encode::EncodedObs, crate::encode::EncodedObs)> = self
+            .battles
+            .par_iter_mut()
+            .zip(self.rng_seeds.par_iter_mut())
+            .enumerate()
+            .map(|(i, (b, seed))| {
+                let mut rng = SmallRng::seed_from_u64(*seed);
+                let (done, win_opt, luck_p0) = b.step(acts0[i], acts1[i], dex, &mut rng);
+                let reward_p0 = match win_opt {
+                    Some(0) => 1.0,
+                    Some(1) => -1.0,
+                    _ => 0.0,
+                };
+                if done && auto_reset {
+                    let i0 = rng.gen_range(0..pool.len());
+                    let i1 = rng.gen_range(0..pool.len());
+                    *b = Battle::new(gen, pool[i0].clone(), pool[i1].clone());
+                }
+                *seed = rng.gen();
+                let o0 = encode_observation(b, 0, dex, None, hidden);
+                let o1 = encode_observation(b, 1, dex, None, hidden);
+                (reward_p0, luck_p0, done, o0, o1)
+            })
+            .collect();
+
+        let mut rewards = Vec::with_capacity(n);
+        let mut lucks = Vec::with_capacity(n);
+        let mut dones = Vec::with_capacity(n);
+        let mut finished = 0usize;
+
+        let mut tok0 = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
+        let mut id0 = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let mut gf0 = Vec::with_capacity(n * GLOBAL_DIM);
+        let mut m0 = Vec::with_capacity(n * N_ACTIONS);
+
+        let mut tok1 = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
+        let mut id1 = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let mut gf1 = Vec::with_capacity(n * GLOBAL_DIM);
+        let mut m1 = Vec::with_capacity(n * N_ACTIONS);
+
+        for (r, l, d, o0, o1) in results {
+            rewards.push(r);
+            lucks.push(l);
+            dones.push(d);
+            if d { finished += 1; }
+            tok0.extend_from_slice(&o0.tokens);
+            id0.extend_from_slice(&o0.token_ids);
+            gf0.extend_from_slice(&o0.global_feats);
+            m0.extend_from_slice(&o0.action_mask);
+            tok1.extend_from_slice(&o1.tokens);
+            id1.extend_from_slice(&o1.token_ids);
+            gf1.extend_from_slice(&o1.global_feats);
+            m1.extend_from_slice(&o1.action_mask);
+        }
+
+        let b0 = StepBatch {
+            tokens: tok0,
+            token_ids: id0,
+            global_feats: gf0,
+            action_masks: m0,
+            rewards: Vec::new(),
+            luck_deltas: Vec::new(),
+            dones: Vec::new(),
+            winners: Vec::new(),
+            turns: Vec::new(),
+        };
+        let b1 = StepBatch {
+            tokens: tok1,
+            token_ids: id1,
+            global_feats: gf1,
+            action_masks: m1,
+            rewards: Vec::new(),
+            luck_deltas: Vec::new(),
+            dones: Vec::new(),
+            winners: Vec::new(),
+            turns: Vec::new(),
+        };
+        (rewards, lucks, dones, finished, b0, b1)
+    }
+
     /// Run `n_games` full random/heuristic playouts in parallel for throughput benchmarking.
     pub fn bench_games(gen: u8, pool: &[[crate::battle::Pokemon; 6]], dex: &Dex, n_games: usize, seed: u64) -> usize {
         (0..n_games)
