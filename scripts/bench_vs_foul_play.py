@@ -98,16 +98,12 @@ def _build_pe_state(snap: dict[str, Any], pe_mod: Any) -> Any:
             vs.add("leechseed")
         if int(am["taunt_turns"]) > 0:
             vs.add("taunt")
-        if int(am["encore_turns"]) > 0:
-            vs.add("encore")
         if int(am["confused_turns"]) > 0:
             vs.add("confusion")
-        if int(am["choice_lock"]) != 255:
-            vs.add("lockedmove")
         vsd = pe_mod.VolatileStatusDurations(
             confusion=int(am["confused_turns"]),
-            encore=int(am["encore_turns"]),
-            lockedmove=1 if int(am["choice_lock"]) != 255 else 0,
+            encore=0,
+            lockedmove=0,
             slowstart=0,
             taunt=int(am["taunt_turns"]),
             yawn=0,
@@ -194,7 +190,9 @@ def _foul_play_action(
         if res.s1:
             best = max(res.s1, key=lambda r: r.visits)
             return _map_pe_choice_to_lc_action(best.move_choice, snap["sides"][1], battle), False
-    except Exception:
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
         pass
     # Safe fallback if poke-engine rejects a rare Gen 4 edge case
     probs = battle.heuristic_policy(1)
