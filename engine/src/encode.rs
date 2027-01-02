@@ -54,7 +54,8 @@ fn write_mon_token(
         out[17 + i] = (mon.boosts[i + 1] as f32) / 6.0;
     }
     // Key LC item indicators (Eviolite, Oran, Berry Juice, Scarf, LO, Sash)
-    if is_ours || !hidden || mon.item_revealed {
+    let item_vis = is_ours || !hidden || mon.item_revealed || (is_active && dex.item_key(mon.item_id) == "airballoon");
+    if item_vis {
         let fl = dex.item_flag(mon.item_id);
         out[22] = if (fl & 1) != 0 { 1.0 } else { 0.0 };  // eviolite
         out[23] = if (fl & 2) != 0 { 1.0 } else { 0.0 };  // oranberry
@@ -82,7 +83,7 @@ fn write_mon_token(
     // Categorical token IDs: [species, ability, item, move0, move1, move2]
     ids[0] = if is_ours || !hidden || mon.revealed { mon.species_id as i32 } else { 0 };
     ids[1] = if is_ours || !hidden || mon.ability_revealed { mon.ability_id as i32 } else { 0 };
-    ids[2] = if is_ours || !hidden || mon.item_revealed { mon.item_id as i32 } else { 0 };
+    ids[2] = if item_vis { mon.item_id as i32 } else { 0 };
     for m in 0..3 {
         ids[3 + m] = if is_ours || !hidden || mon.revealed_moves[m] { mon.moves[m] as i32 } else { 0 };
     }

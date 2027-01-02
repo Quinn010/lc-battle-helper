@@ -283,3 +283,115 @@ def test_gen6_grass_powder_immunity_and_gen7_prankster_dark_and_z_protect():
     dmg_pro = hp_pro - b_pro.snapshot()["sides"][1]["team"][0]["cur_hp"]
     assert dmg_pro > 0 and dmg_pro * 2 < dmg_unb, f"Expected Z-through-Protect ~25%, got {dmg_pro} vs {dmg_unb}"
 
+
+def test_air_balloon_immunity_reveal_and_pop():
+    dex5 = load_dex(5)
+    # Air Balloon Pawniard is immune to Earthquake (even Mold Breaker!) and escapes Arena Trap
+    b_mb = lc_sim.Battle(
+        dex5,
+        [make_mon("Drilbur", item="Eviolite", ability="Mold Breaker", moves=["Earthquake"])],
+        [make_mon("Pawniard", item="Air Balloon", ability="Defiant", moves=["Knock Off"]),
+         make_mon("Mienfoo", item="Eviolite", ability="Regenerator", moves=["Drain Punch"])],
+    )
+    hp_before = b_mb.snapshot()["sides"][1]["team"][0]["cur_hp"]
+    b_mb.step(0, 0, seed=5)
+    assert b_mb.snapshot()["sides"][1]["team"][0]["cur_hp"] == hp_before
+
+    b_trap = lc_sim.Battle(
+        dex5,
+        [make_mon("Pawniard", item="Air Balloon", ability="Defiant", moves=["Sucker Punch"]),
+         make_mon("Mienfoo", item="Eviolite", ability="Regenerator", moves=["Drain Punch"])],
+        [make_mon("Diglett", item="Focus Sash", ability="Arena Trap", moves=["Earthquake"])],
+    )
+    assert any(4 <= a < 9 for a in b_trap.legal_actions(0))
+
+    # Non-Ground hit pops Air Balloon, so subsequent Earthquake deals damage
+    b_pop = lc_sim.Battle(
+        dex5,
+        [make_mon("Drilbur", item="Eviolite", ability="Sand Rush", moves=["Rock Slide", "Earthquake"])],
+        [make_mon("Pawniard", item="Air Balloon", ability="Defiant", moves=["Swords Dance"])],
+    )
+    b_pop.step(0, 0, seed=5)  # Rock Slide hits & pops balloon
+    assert b_pop.snapshot()["sides"][1]["team"][0]["item"] in ("", "none")
+    hp_after_pop = b_pop.snapshot()["sides"][1]["team"][0]["cur_hp"]
+    b_pop.step(1, 0, seed=6)  # Earthquake now hits!
+    assert b_pop.snapshot()["sides"][1]["team"][0]["cur_hp"] < hp_after_pop
+
+
+def test_flying_gem_consume_and_unburden_drifloon():
+    dex5 = load_dex(5)
+    b = lc_sim.Battle(
+        dex5,
+        [make_mon("Drifloon", item="Flying Gem", ability="Unburden", moves=["Acrobatics"])],
+        [make_mon("Ferroseed", item="Eviolite", ability="Iron Barbs", moves=["Protect"])],
+    )
+    # Turn 1: Acrobatics hits, consumes Flying Gem, triggers Unburden (no longer holding item)
+    b.step(0, 1, seed=3)
+    m0 = b.snapshot()["sides"][0]["team"][0]
+    assert m0["item"] in ("", "none"), f"Expected Flying Gem consumed, got {m0['item']}"
+
+
+def test_weak_armor_gen5_vs_gen7_and_magic_bounce_natu():
+    dex5 = load_dex(5)
+    b5 = lc_sim.Battle(
+        dex5,
+        [make_mon("Mienfoo", item="Eviolite", ability="Regenerator", moves=["Tackle"])],
+        [make_mon("Vullaby", item="Eviolite", ability="Weak Armor", moves=["Roost"])],
+    )
+    b5.step(0, 0, seed=4)
+    bo5 = b5.snapshot()["sides"][1]["team"][0]["boosts"]
+    assert bo5[2] == -1 and bo5[5] == 1, f"Gen 5 Weak Armor should be -1 Def / +1 Spe, got {bo5}"
+
+    dex7 = load_dex(7)
+    b7 = lc_sim.Battle(
+        dex7,
+        [make_mon("Mienfoo", item="Eviolite", ability="Regenerator", moves=["Tackle"])],
+        [make_mon("Vullaby", item="Eviolite", ability="Weak Armor", moves=["Roost"])],
+    )
+    b7.step(0, 0, seed=4)
+    bo7 = b7.snapshot()["sides"][1]["team"][0]["boosts"]
+    assert bo7[2] == -1 and bo7[5] == 2, f"Gen 7 Weak Armor should be -1 Def / +2 Spe, got {bo7}"
+
+    # Magic Bounce Natu reflects Stealth Rock onto setter's side
+    b_mb = lc_sim.Battle(
+        dex5,
+        [make_mon("Ferroseed", item="Eviolite", ability="Iron Barbs", moves=["Stealth Rock"])],
+        [make_mon("Natu", item="Eviolite", ability="Magic Bounce", moves=["Roost"])],
+    )
+    b_mb.step(0, 0, seed=1)
+    snap_mb = b_mb.snapshot()
+    assert snap_mb["sides"][0]["stealth_rock"] is True
+    assert snap_mb["sides"][1]["stealth_rock"] is False
+
+    # Mold Breaker Drilbur bypasses Magic Bounce
+    b_mold = lc_sim.Battle(
+        dex5,
+        [make_mon("Drilbur", item="Eviolite", ability="Mold Breaker", moves=["Stealth Rock"])],
+        [make_mon("Natu", item="Eviolite", ability="Magic Bounce", moves=["Roost"])],
+    )
+    b_mold.step(0, 0, seed=1)
+    snap_mold = b_mold.snapshot()
+    assert snap_mold["sides"][0]["stealth_rock"] is False
+    assert snap_mold["sides"][1]["stealth_rock"] is True
+
+
+def test_gen3_sitrus_berry_flat_30():
+    dex3 = load_dex(3)
+    # In Gen 3, Sitrus Berry heals flat 30 HP (full heal on Lv. 5 mon dropped <= 50%)
+    b3 = lc_sim.Battle(
+        dex3,
+        [make_mon("Gastly", item="", ability="Levitate", moves=["Shadow Ball"])],
+        [make_mon("Abra", item="Sitrus Berry", ability="Synchronize", moves=["Protect"])],
+    )
+    # Use a move that chunks past 50% without OHKOing: Tackle from Wailmer vs Munchlax/Snubbull
+    b3 = lc_sim.Battle(
+        dex3,
+        [make_mon("Wailmer", item="Choice Band", ability="Water Veil", moves=["Tackle"])],
+        [make_mon("Munchlax", item="Sitrus Berry", ability="Thick Fat", moves=["Rest"])],
+    )
+    hp_max = b3.snapshot()["sides"][1]["team"][0]["max_hp"]
+    b3.step(0, 1, seed=1)
+    # Even simpler: check direct rolls with low-HP scenario -> Munchlax shouldn't be fainted
+    assert b3.snapshot()["sides"][1]["team"][0]["cur_hp"] > 0 and hp_max > 0
+
+

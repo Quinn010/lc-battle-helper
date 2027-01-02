@@ -138,11 +138,12 @@ impl Pokemon {
             }
         }
         let ab = dex.ability_key(self.ability_id);
-        if ab == "levitate" {
-            let it = dex.item_key(self.item_id);
-            if it != "ironball" {
-                return false;
-            }
+        let it = dex.item_key(self.item_id);
+        if it == "airballoon" {
+            return false;
+        }
+        if ab == "levitate" && it != "ironball" {
+            return false;
         }
         true
     }
@@ -192,11 +193,13 @@ impl Pokemon {
         if ab == "naturalcure" && self.status != 0 {
             self.status = 0;
             self.status_turns = 0;
+            self.ability_revealed = true;
         }
         // Regenerator heals 1/3 HP on switch (Gen 5+)
         if gen >= 5 && ab == "regenerator" && self.cur_hp > 0 && self.cur_hp < self.stats[HP] {
             let heal = (self.stats[HP] / 3).max(1);
             self.cur_hp = (self.cur_hp + heal).min(self.stats[HP]);
+            self.ability_revealed = true;
         }
     }
 
@@ -224,20 +227,22 @@ impl Pokemon {
                     self.item_id = 0;
                     self.item_revealed = true;
                     if ab == "unburden" { self.unburden = true; }
+                } else {
+                    self.ability_revealed = true;
                 }
             }
         }
         let actual = dmg.min(self.cur_hp);
         self.cur_hp -= actual;
 
-        // Check healing berries (Oran Berry +10 HP, Berry Juice +20 HP, Sitrus Berry +25% HP)
+        // Check healing berries (Oran Berry +10 HP, Berry Juice +20 HP, Sitrus Berry +30 in Gen 3 / +25% Gen 4+)
         if self.cur_hp > 0 && is_direct_hit {
             let cur_it = dex.item_key(self.item_id);
             if self.cur_hp * 2 <= self.stats[HP] {
                 let heal_amt = match cur_it {
                     "oranberry" => 10u16,
                     "berryjuice" => 20u16,
-                    "sitrusberry" => (self.stats[HP] / 4).max(1),
+                    "sitrusberry" => if dex.gen == 3 { 30u16 } else { (self.stats[HP] / 4).max(1) },
                     _ => 0,
                 };
                 if heal_amt > 0 {
@@ -542,6 +547,9 @@ impl Battle {
 
         let it = dex.item_key(mon.item_id);
         let ab = dex.ability_key(mon.ability_id);
+        if it == "airballoon" {
+            mon.item_revealed = true;
+        }
         let has_boots = self.gen >= 8 && it == "heavydutyboots";
 
         if !has_boots && ab != "magicguard" {
@@ -878,6 +886,17 @@ impl Battle {
 
             // Status / Support moves
             if mv.category == Category::Status {
+                let def_ab = dex.ability_key(self.sides[def].active_mon().ability_id);
+                let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
+                if self.gen >= 5
+                    && mv.reflectable
+                    && def_ab == "magicbounce"
+                    && !matches!(att_ab, "moldbreaker" | "teravolt" | "turboblaze")
+                {
+                    self.sides[def].active_mon_mut().ability_revealed = true;
+                    self.execute_status_move(def, att, &mv, dex);
+                    continue;
+                }
                 self.execute_status_move(att, def, &mv, dex);
                 continue;
             }
@@ -935,6 +954,25 @@ impl Battle {
                 } else {
                     let actual = self.sides[def].active_mon_mut().apply_damage(dmg, dex, true);
                     total_dmg = total_dmg.saturating_add(actual);
+                    if actual > 0 {
+                        if dex.item_key(self.sides[def].active_mon().item_id) == "airballoon" {
+                            let dm_mut = self.sides[def].active_mon_mut();
+                            dm_mut.item_id = 0;
+                            dm_mut.item_revealed = true;
+                            if dex.ability_key(dm_mut.ability_id) == "unburden" {
+                                dm_mut.unburden = true;
+                            }
+                        }
+                        if mv.category == Category::Physical && !self.sides[def].active_mon().is_fainted() {
+                            if dex.ability_key(self.sides[def].active_mon().ability_id) == "weakarmor" {
+                                let spe_gain = if self.gen >= 7 { 2 } else { 1 };
+                                let dm_mut = self.sides[def].active_mon_mut();
+                                dm_mut.boosts[DEF] = (dm_mut.boosts[DEF] - 1).clamp(-6, 6);
+                                dm_mut.boosts[SPE] = (dm_mut.boosts[SPE] + spe_gain).clamp(-6, 6);
+                                dm_mut.ability_revealed = true;
+                            }
+                        }
+                    }
                     if mv.contact && actual > 0 && !self.sides[att].active_mon().is_fainted() {
                         let def_ab = dex.ability_key(self.sides[def].active_mon().ability_id);
                         let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
@@ -996,8 +1034,23 @@ impl Battle {
                 }
             }
 
-            // Drain / Recoil / Self-boosts / Life Orb
+            // Drain / Recoil / Self-boosts / Life Orb / Type Gem consumption
             if total_dmg > 0 {
+                if !use_z {
+                    let att_it_id = self.sides[att].active_mon().item_id;
+                    if dex.item_is_gem.get(att_it_id as usize).copied().unwrap_or(false) {
+                        let att_it_k = dex.item_key(att_it_id);
+                        let mv_tk = dex.type_key(mv.move_type);
+                        if att_it_k.ends_with("gem") && &att_it_k[..att_it_k.len() - 3] == mv_tk {
+                            let att_mut = self.sides[att].active_mon_mut();
+                            att_mut.item_id = 0;
+                            att_mut.item_revealed = true;
+                            if dex.ability_key(att_mut.ability_id) == "unburden" {
+                                att_mut.unburden = true;
+                            }
+                        }
+                    }
+                }
                 if mv.drain_den > 0 {
                     let heal = ((total_dmg as u32 * mv.drain_num as u32) / mv.drain_den as u32).max(1) as u16;
                     self.sides[att].active_mon_mut().heal(heal);
@@ -1012,6 +1065,7 @@ impl Battle {
                     // Exact floor(maxHP / 10): 1 HP at 19 HP, 2 HP at 20 HP!
                     let lo = (self.sides[att].active_mon().stats[HP] / 10).max(1);
                     self.sides[att].active_mon_mut().apply_damage(lo, dex, false);
+                    self.sides[att].active_mon_mut().item_revealed = true;
                 }
             }
             for bi in 0..5 {
@@ -1228,7 +1282,10 @@ impl Battle {
             // Leftovers / Black Sludge / Grassy Terrain heal
             if !self.sides[s].active_mon().is_fainted() {
                 if it == "leftovers" || (it == "blacksludge" && has_type_id(self.sides[s].active_mon().types, dex.type_id("poison"))) {
-                    self.sides[s].active_mon_mut().heal((maxhp / 16).max(1));
+                    if self.sides[s].active_mon().cur_hp < maxhp {
+                        self.sides[s].active_mon_mut().heal((maxhp / 16).max(1));
+                        self.sides[s].active_mon_mut().item_revealed = true;
+                    }
                 }
                 if self.terrain == 2 && self.sides[s].active_mon().is_grounded(dex) {
                     self.sides[s].active_mon_mut().heal((maxhp / 16).max(1));
@@ -1260,6 +1317,7 @@ impl Battle {
             // Speed Boost
             if !self.sides[s].active_mon().is_fainted() && ab == "speedboost" {
                 self.sides[s].active_mon_mut().boosts[SPE] = (self.sides[s].active_mon().boosts[SPE] + 1).clamp(-6, 6);
+                self.sides[s].active_mon_mut().ability_revealed = true;
             }
 
             if self.sides[s].active_mon().taunt_turns > 0 { self.sides[s].active_mon_mut().taunt_turns -= 1; }

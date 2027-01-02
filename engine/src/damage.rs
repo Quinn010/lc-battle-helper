@@ -246,6 +246,9 @@ pub fn calc_damage_rolls(
     if mv_type_key == "ground" && dfn_ab == "levitate" && dfn_it != "ironball" {
         return [0; 16];
     }
+    if mv_type_key == "ground" && dfn_it == "airballoon" {
+        return [0; 16];
+    }
     if mv_type_key == "water" && matches!(dfn_ab, "waterabsorb" | "dryskin") {
         return [0; 16];
     }
