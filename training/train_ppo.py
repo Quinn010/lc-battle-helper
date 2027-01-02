@@ -904,7 +904,12 @@ def train_ppo(
                     buf_logp[0, t].copy_(logp0)
                     buf_val[0, t].copy_(out0["value"])
                     a1_list = env.search_actions(1, seed=seed + upd * 1009 + t)
-                    a1 = torch.tensor(a1_list, dtype=torch.long, device=device)
+                    a1_np = (
+                        np.frombuffer(a1_list, dtype=np.uint8)
+                        if isinstance(a1_list, (bytes, bytearray))
+                        else np.asarray(a1_list, dtype=np.uint8)
+                    )
+                    a1 = torch.from_numpy(a1_np.copy()).to(device=device, dtype=torch.long)
                     a0_list = a0.cpu().tolist()
                 else:
                     assert opp_model is not None

@@ -409,6 +409,7 @@ def test_v3_full_pipeline_distill_vine_muon_human_opp_swa_and_resume(tmp_path: P
     # 4. Resume verifies best_score persistence & continues cleanly
     train_ppo(
         fmt="gen4lc", n_envs=8, rollout_steps=6, updates=3, ppo_epochs=1, minibatch_size=16,
+        search_opp_prob=1.0,
         resume=True, save_every=1, eval_every=1, eval_games=4, eval_search_games=4,
         compact=True, arch="v3", optimizer_name="muon",
         init_ckpt=v3_imit, sparring_ckpt=v2_teacher, human_opp_ckpt=human_ckpt,
