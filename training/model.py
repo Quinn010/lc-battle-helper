@@ -82,6 +82,15 @@ class BiasedTransformerBlock(nn.Module):
         return x
 
 
+def obs_shapes(obs_version: int) -> tuple[int, int, int, int]:
+    """Return (n_tokens, n_ids_per_token, pair_dim, pair_len) for obs_version 1, 2, or 3."""
+    if obs_version >= 3:
+        return 22, 7, 8, 288
+    if obs_version == 2:
+        return 18, 6, 4, 144
+    return 18, 6, 0, 0
+
+
 class LCTransformerNet(nn.Module):
     def __init__(
         self,
@@ -103,12 +112,14 @@ class LCTransformerNet(nn.Module):
         obs_version: int = 1,
         pair_dim: int = 4,
         emb_d: int | None = None,
+        n_ids_per_token: int | None = None,
     ):
         super().__init__()
         self.arch_version = int(arch_version)
         self.obs_version = int(obs_version)
         self.pair_dim = int(pair_dim)
         self.n_bins = int(n_bins)
+        self.n_ids_per_token = int(n_ids_per_token) if n_ids_per_token is not None else (7 if self.arch_version >= 3 else 6)
 
         if self.arch_version == 1:
             e_dim = 32 if emb_d is None else int(emb_d)
@@ -166,7 +177,7 @@ class LCTransformerNet(nn.Module):
             self.aux_pp = nn.Linear(h, 4)
             self.aux_fate = nn.Linear(h, 12)
             self.aux_ko = nn.Linear(h, 2)
-        else:
+        elif self.arch_version == 2:
             e_dim = 48 if emb_d is None else int(emb_d)
             self.cfg = {
                 "num_species": num_species,
@@ -225,6 +236,70 @@ class LCTransformerNet(nn.Module):
             self.aux_pp = nn.Linear(h, 4)
             self.aux_fate_head = nn.Linear(d_model, 1)
             self.aux_ko = nn.Linear(h, 2)
+        else:
+            # arch_version == 3: ChangClef-optimal (22 tokens, 7 IDs/tok, asymmetric 6x6x8 pair bias, opp active move heads)
+            e_dim = 48 if emb_d is None else int(emb_d)
+            n_ids = 7
+            self.n_ids_per_token = n_ids
+            self.cfg = {
+                "num_species": num_species,
+                "num_abilities": num_abilities,
+                "num_items": num_items,
+                "num_moves": num_moves,
+                "n_tokens": n_tokens,
+                "token_dim": token_dim,
+                "global_dim": global_dim,
+                "n_actions": n_actions,
+                "d_model": d_model,
+                "n_heads": n_heads,
+                "n_layers": n_layers,
+                "d_ff": d_ff,
+                "dropout": dropout,
+                "n_bins": n_bins,
+                "arch_version": 3,
+                "obs_version": 3,
+                "pair_dim": self.pair_dim,
+                "emb_d": e_dim,
+                "n_ids_per_token": n_ids,
+            }
+            self.register_buffer("bin_centers", torch.linspace(0.0, 1.0, n_bins))
+
+            self.emb_species = nn.Embedding(num_species + 4, e_dim, padding_idx=0)
+            self.emb_ability = nn.Embedding(num_abilities + 4, e_dim, padding_idx=0)
+            self.emb_item = nn.Embedding(num_items + 4, e_dim, padding_idx=0)
+            self.emb_move = nn.Embedding(num_moves + 4, e_dim, padding_idx=0)
+
+            self.in_proj = nn.Linear(token_dim + e_dim * 7, d_model)
+            self.in_norm = RMSNorm(d_model)
+            self.pair_bias_our_to_opp = nn.Linear(self.pair_dim, n_heads)
+            self.pair_bias_opp_to_our = nn.Linear(self.pair_dim, n_heads)
+            self.blocks = nn.ModuleList([
+                BiasedTransformerBlock(d_model, n_heads, d_ff, dropout=dropout)
+                for _ in range(n_layers)
+            ])
+            self.final_norm = RMSNorm(d_model)
+
+            h = d_model * 2
+            self.field_trunk = nn.Sequential(
+                nn.Linear(d_model * 3 + global_dim, h),
+                nn.GELU(),
+                RMSNorm(h),
+            )
+            self.ctx_proj = nn.Linear(h, d_model)
+            # Our per-token action heads
+            self.move_head = nn.Linear(d_model * 2, 2)
+            self.switch_head = nn.Linear(d_model * 2, 1)
+            self.struggle_head = nn.Linear(h, 1)
+
+            # Opponent per-token action heads (residual on field-context prior so unrevealed moves stay calibrated)
+            self.opp_policy_head = nn.Linear(h, n_actions)
+            self.opp_move_head = nn.Linear(d_model * 2, 2)
+            self.opp_switch_head = nn.Linear(d_model * 2, 1)
+
+            self.value_head = nn.Linear(h, n_bins)
+            # Training-only auxiliary heads (remaining turns + per-mon final HP)
+            self.aux_turns = nn.Linear(h, 1)
+            self.aux_fate_head = nn.Linear(d_model, 1)
 
     @staticmethod
     def v2_kwargs(
@@ -266,6 +341,87 @@ class LCTransformerNet(nn.Module):
             "pair_dim": 4,
         }
 
+    @staticmethod
+    def v3_kwargs(
+        num_species: int = 1200,
+        num_abilities: int = 300,
+        num_items: int = 600,
+        num_moves: int = 900,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        if compact:
+            return {
+                "num_species": num_species,
+                "num_abilities": num_abilities,
+                "num_items": num_items,
+                "num_moves": num_moves,
+                "n_tokens": 22,
+                "token_dim": 64,
+                "global_dim": 48,
+                "n_actions": 14,
+                "d_model": 64,
+                "n_heads": 4,
+                "n_layers": 2,
+                "d_ff": 128,
+                "emb_d": 16,
+                "dropout": 0.0,
+                "arch_version": 3,
+                "obs_version": 3,
+                "pair_dim": 8,
+                "n_ids_per_token": 7,
+            }
+        return {
+            "num_species": num_species,
+            "num_abilities": num_abilities,
+            "num_items": num_items,
+            "num_moves": num_moves,
+            "n_tokens": 22,
+            "token_dim": 64,
+            "global_dim": 48,
+            "n_actions": 14,
+            "d_model": 256,
+            "n_heads": 4,
+            "n_layers": 4,
+            "d_ff": 1024,
+            "emb_d": 48,
+            "dropout": 0.0,
+            "arch_version": 3,
+            "obs_version": 3,
+            "pair_dim": 8,
+            "n_ids_per_token": 7,
+        }
+
+    @staticmethod
+    def human_opp_kwargs(
+        num_species: int = 1200,
+        num_abilities: int = 300,
+        num_items: int = 600,
+        num_moves: int = 900,
+        compact: bool = False,
+    ) -> dict[str, Any]:
+        if compact:
+            return LCTransformerNet.v3_kwargs(num_species, num_abilities, num_items, num_moves, compact=True)
+        return {
+            "num_species": num_species,
+            "num_abilities": num_abilities,
+            "num_items": num_items,
+            "num_moves": num_moves,
+            "n_tokens": 22,
+            "token_dim": 64,
+            "global_dim": 48,
+            "n_actions": 14,
+            "d_model": 128,
+            "n_heads": 4,
+            "n_layers": 2,
+            "d_ff": 512,
+            "emb_d": 32,
+            "dropout": 0.1,
+            "arch_version": 3,
+            "obs_version": 3,
+            "pair_dim": 8,
+            "n_ids_per_token": 7,
+        }
+
     def forward(
         self,
         tokens: torch.Tensor,
@@ -283,14 +439,18 @@ class LCTransformerNet(nn.Module):
         m1 = token_ids[..., 4].clamp(0, self.cfg["num_moves"])
         m2 = token_ids[..., 5].clamp(0, self.cfg["num_moves"])
 
-        e = torch.cat([
+        e_parts = [
             self.emb_species(s_id),
             self.emb_ability(a_id),
             self.emb_item(i_id),
             self.emb_move(m0),
             self.emb_move(m1),
             self.emb_move(m2),
-        ], dim=-1)
+        ]
+        if self.arch_version >= 3:
+            m3 = token_ids[..., 6].clamp(0, self.cfg["num_moves"])
+            e_parts.append(self.emb_move(m3))
+        e = torch.cat(e_parts, dim=-1)
 
         if self.arch_version == 1:
             x = self.in_proj(torch.cat([tokens, e], dim=-1)) + self.pos_emb
@@ -321,16 +481,22 @@ class LCTransformerNet(nn.Module):
                 "aux_ko": self.aux_ko(feat).float(),
             }
 
-        # arch_version == 2: RMSNorm + 6x6 pairwise attention bias + per-token heads
+        # arch_version == 2 or 3: RMSNorm + pairwise attention bias + per-token heads
         B, T, _ = tokens.shape
         x = self.in_norm(self.in_proj(torch.cat([tokens, e], dim=-1)))
         if pair_feats is None:
             pair_feats = torch.zeros((B, 36, self.pair_dim), dtype=x.dtype, device=x.device)
         pf = pair_feats.to(dtype=x.dtype).view(B, 6, 6, self.pair_dim)
-        pb = self.pair_bias_proj(pf).permute(0, 3, 1, 2)  # [B, H, 6, 6]
         attn_bias = torch.zeros((B, self.cfg["n_heads"], T, T), dtype=x.dtype, device=x.device)
-        attn_bias[:, :, 0:6, 6:12] = pb
-        attn_bias[:, :, 6:12, 0:6] = pb.transpose(-1, -2)
+        if self.arch_version == 2:
+            pb = self.pair_bias_proj(pf).permute(0, 3, 1, 2)  # [B, H, 6, 6]
+            attn_bias[:, :, 0:6, 6:12] = pb
+            attn_bias[:, :, 6:12, 0:6] = pb.transpose(-1, -2)
+        else:
+            pb_fwd = self.pair_bias_our_to_opp(pf).permute(0, 3, 1, 2)  # [B, H, 6, 6]
+            pb_rev = self.pair_bias_opp_to_our(pf).permute(0, 3, 1, 2)  # [B, H, 6, 6]
+            attn_bias[:, :, 0:6, 6:12] = pb_fwd
+            attn_bias[:, :, 6:12, 0:6] = pb_rev.transpose(-1, -2)
 
         for blk in self.blocks:
             x = blk(x, attn_bias=attn_bias)
@@ -353,9 +519,12 @@ class LCTransformerNet(nn.Module):
             policy_logits = policy_logits.masked_fill(~action_mask, -1e9)
 
         opp_sw = self.opp_switch_head(torch.cat([x[:, 7:12], ctx_s], dim=-1)).squeeze(-1).float()
-        opp_policy_logits = self.opp_policy_head(field_feat).float()
-        opp_policy_logits = opp_policy_logits.clone()
+        opp_policy_logits = self.opp_policy_head(field_feat).float().clone()
         opp_policy_logits[:, 4:9] = opp_policy_logits[:, 4:9] + opp_sw
+        if self.arch_version >= 3:
+            opp_mv_out = self.opp_move_head(torch.cat([x[:, 18:22], ctx_m], dim=-1)).float()
+            opp_policy_logits[:, 0:4] = opp_policy_logits[:, 0:4] + opp_mv_out[..., 0]
+            opp_policy_logits[:, 9:13] = opp_policy_logits[:, 9:13] + opp_mv_out[..., 1]
 
         value_logits = self.value_head(field_feat).float()
         value_probs = F.softmax(value_logits, dim=-1)
@@ -363,16 +532,18 @@ class LCTransformerNet(nn.Module):
 
         aux_fate = self.aux_fate_head(x[:, 0:12]).squeeze(-1).float()
 
-        return {
+        out: dict[str, torch.Tensor] = {
             "policy_logits": policy_logits,
             "opp_policy_logits": opp_policy_logits,
             "value_logits": value_logits,
             "value": value,
             "aux_turns": self.aux_turns(field_feat).float(),
-            "aux_pp": self.aux_pp(field_feat).float(),
             "aux_fate": aux_fate,
-            "aux_ko": self.aux_ko(field_feat).float(),
         }
+        if self.arch_version == 2:
+            out["aux_pp"] = self.aux_pp(field_feat).float()
+            out["aux_ko"] = self.aux_ko(field_feat).float()
+        return out
 
     def num_parameters(self) -> int:
         return sum(p.numel() for p in self.parameters())

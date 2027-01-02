@@ -145,7 +145,7 @@ def make_muon_optimizer(
     muon_params: list[nn.Parameter] = []
     adam_params: list[nn.Parameter] = []
 
-    hidden_prefixes = ("in_proj", "encoder", "blocks", "trunk", "field_trunk", "pair_bias_proj")
+    hidden_prefixes = ("in_proj", "encoder", "blocks", "trunk", "field_trunk", "ctx_proj", "pair_bias_")
     excluded_substrings = ("emb_", "_head", "aux_", "norm", "pos_emb")
 
     for name, p in model.named_parameters():

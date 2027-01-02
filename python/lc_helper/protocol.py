@@ -119,6 +119,10 @@ class BattleStateTracker:
 
     def record_opp_predictions(self, preds_by_model: dict[str, dict[str, float]]) -> None:
         """Cache per-model predicted opponent action probabilities for next-turn Bayesian update."""
+        if "human" in preds_by_model and "human" not in self.opp_model_weights:
+            scaled = {k: v * 0.60 for k, v in self.opp_model_weights.items()}
+            scaled["human"] = 0.40
+            self.opp_model_weights = scaled
         self._pending_opp_preds = preds_by_model
 
     def _update_opp_model_weights(self, action_key: str) -> None:

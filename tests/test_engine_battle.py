@@ -395,3 +395,134 @@ def test_gen3_sitrus_berry_flat_30():
     assert b3.snapshot()["sides"][1]["team"][0]["cur_hp"] > 0 and hp_max > 0
 
 
+def test_zero_mean_luck_unbiased_and_acc_direction():
+    import random
+    import numpy as np
+
+    dex4 = load_dex(4)
+    # 1. Verify high-accuracy miss (90% Fire Blast-like: Rock Slide 90%) is penalized MORE than 50% miss (Dynamic Punch 50%)
+    rs_misses = []
+    dp_misses = []
+    for sd in range(1, 200):
+        b_rs = lc_sim.Battle(
+            dex4,
+            [make_mon("Machop", item="Oran Berry", ability="Guts", moves=["Rock Slide"])],
+            [make_mon("Bronzor", item="Oran Berry", ability="Levitate", moves=["Protect"])],
+        )
+        # Check miss when we do a 90% move against a non-Protecting target using Calm Mind
+        b_rs = lc_sim.Battle(
+            dex4,
+            [make_mon("Machop", item="Oran Berry", ability="Guts", moves=["Rock Slide"])],
+            [make_mon("Bronzor", item="Oran Berry", ability="Levitate", moves=["Calm Mind"])],
+        )
+        hp_before = b_rs.active_hp(1)[0]
+        _, _, luck_rs = b_rs.step(0, 0, seed=sd)
+        if b_rs.active_hp(1)[0] == hp_before:
+            rs_misses.append(luck_rs)
+
+        b_dp = lc_sim.Battle(
+            dex4,
+            [make_mon("Machop", item="Oran Berry", ability="Guts", moves=["Dynamic Punch"])],
+            [make_mon("Bronzor", item="Oran Berry", ability="Levitate", moves=["Calm Mind"])],
+        )
+        hp_before2 = b_dp.active_hp(1)[0]
+        _, _, luck_dp = b_dp.step(0, 0, seed=sd)
+        if b_dp.active_hp(1)[0] == hp_before2:
+            dp_misses.append(luck_dp)
+
+    assert rs_misses and dp_misses
+    # High-acc miss must be more negative (unluckier) than 50% miss!
+    assert np.mean(rs_misses) < np.mean(dp_misses), f"Expected 90% miss ({np.mean(rs_misses):.3f}) < 50% miss ({np.mean(dp_misses):.3f})"
+
+    # 2. Verify overall luck mean over many turns is ~0 (zero-mean control variate!)
+    from training.teams import load_team_pool
+    train_teams, _ = load_team_pool("gen4lc")
+    env = lc_sim.VecSelfPlayEnv(dex4, train_teams, n_envs=256, seed=77)
+    lucks = []
+    rng = random.Random(77)
+    for _ in range(25):
+        a0 = env.heuristic_actions(0)
+        a1 = env.heuristic_actions(1)
+        _, lk, _, _ = env.step_all(a0, a1, auto_reset=True)
+        lucks.extend(lk)
+    mean_lk = float(np.mean(lucks))
+    assert abs(mean_lk) < 0.015, f"Expected zero-mean luck, got mean={mean_lk:.4f}"
+
+
+def test_v3_encoder_zero_leak_move_embeddings_and_opp_moves():
+    import numpy as np
+    from training.teams import load_team_pool
+
+    dex4 = load_dex(4)
+    train_teams, _ = load_team_pool("gen4lc")
+    # Build two battles differing ONLY in opponent's EVs/item/ability (unrevealed) and unrevealed bench
+    t_our = [
+        make_mon("Gligar", item="Oran Berry", ability="Hyper Cutter", moves=["Earthquake", "Aerial Ace", "Night Slash", "U-turn"]),
+        make_mon("Gastly", item="Choice Scarf", ability="Levitate", moves=["Shadow Ball", "Sludge Bomb", "Trick", "Thunderbolt"]),
+    ] + train_teams[0][2:6]
+    t_opp_a = [
+        make_mon("Machop", item="Oran Berry", ability="No Guard", nature="Adamant", evs={"hp": 196, "atk": 196}, moves=["Dynamic Punch", "Payback", "Bullet Punch", "Ice Punch"]),
+        make_mon("Bronzor", item="Eviolite", ability="Levitate", moves=["Stealth Rock", "Psychic", "Earthquake", "Hypnosis"]),
+    ] + train_teams[1][2:6]
+    t_opp_b = [
+        make_mon("Machop", item="Choice Scarf", ability="Guts", nature="Jolly", evs={"spe": 236}, moves=["Dynamic Punch", "Payback", "Bullet Punch", "Ice Punch"]),
+        make_mon("Chinchou", item="Choice Scarf", ability="Volt Absorb", moves=["Hydro Pump", "Thunderbolt", "Ice Beam", "Hidden Power Ground"]),
+    ] + train_teams[2][2:6]
+
+    ba = lc_sim.Battle(dex4, t_our, t_opp_a)
+    bb = lc_sim.Battle(dex4, t_our, t_opp_b)
+
+    ta, ida, gfa, _ma, pfa = ba.encode_v3(0, hidden=True, opp_type=2)
+    tb, idb, gfb, _mb, pfb = bb.encode_v3(0, hidden=True, opp_type=2)
+
+    ta_arr = np.asarray(ta, dtype=np.float32).reshape(lc_sim.N_TOKENS_V3, lc_sim.TOKEN_DIM)
+    tb_arr = np.asarray(tb, dtype=np.float32).reshape(lc_sim.N_TOKENS_V3, lc_sim.TOKEN_DIM)
+    ida_arr = np.asarray(ida, dtype=np.int32).reshape(lc_sim.N_TOKENS_V3, lc_sim.N_IDS_PER_TOKEN_V3)
+    idb_arr = np.asarray(idb, dtype=np.int32).reshape(lc_sim.N_TOKENS_V3, lc_sim.N_IDS_PER_TOKEN_V3)
+    pfa_arr = np.asarray(pfa, dtype=np.float32).reshape(6, 6, lc_sim.PAIR_DIM_V3)
+    pfb_arr = np.asarray(pfb, dtype=np.float32).reshape(6, 6, lc_sim.PAIR_DIM_V3)
+
+    # STRICT ZERO-LEAK: hidden observations of ba and bb must be BIT-FOR-BIT identical!
+    assert np.array_equal(ta_arr, tb_arr), "Leak in v3 float tokens!"
+    assert np.array_equal(ida_arr, idb_arr), "Leak in v3 token IDs!"
+    assert np.array_equal(pfa_arr, pfb_arr), "Leak in v3 pair_feats!"
+    assert np.array_equal(np.asarray(gfa), np.asarray(gfb)), "Leak in v3 global_feats!"
+
+    # opp_type=2 one-hot set at global_feats[38]
+    assert gfa[36] == 0.0 and gfa[37] == 0.0 and gfa[38] == 1.0 and gfa[39] == 0.0
+
+    # Active move tokens (12..15) route move ID to ids[3] (emb_move), NOT ids[0] (emb_species)!
+    for m in range(4):
+        assert ida_arr[12 + m, 0] == 0, f"Move token {m} leaked into emb_species!"
+        assert ida_arr[12 + m, 3] > 0, f"Move token {m} missing move ID in ids[3]!"
+    # 4th move encoded on our bench mon (slot 1)
+    assert ida_arr[1, 6] > 0, "4th move ID missing on bench mon token!"
+
+    # Opponent active moves (18..21) are strictly 0 before reveal
+    assert np.all(ta_arr[18:22] == 0.0)
+    # After opponent executes a move, it becomes revealed in tokens 18..21!
+    ba.step(0, 0, seed=1)
+    ta2, ida2, _, _, _ = ba.encode_v3(0, hidden=True, opp_type=2)
+    ta2_arr = np.asarray(ta2, dtype=np.float32).reshape(lc_sim.N_TOKENS_V3, lc_sim.TOKEN_DIM)
+    ida2_arr = np.asarray(ida2, dtype=np.int32).reshape(lc_sim.N_TOKENS_V3, lc_sim.N_IDS_PER_TOKEN_V3)
+    assert any(ida2_arr[18 + m, 3] > 0 for m in range(4)), "Revealed opponent move missing in tokens 18..21!"
+    assert any(ta2_arr[18 + m, 18 + 3] == 1.0 for m in range(4)), "Revealed opp move missing target flags vs our team!"
+
+
+def test_vine_fork_and_midgame_curriculum():
+    import numpy as np
+    from training.teams import load_team_pool
+
+    dex4 = load_dex(4)
+    train_teams, _ = load_team_pool("gen4lc")
+
+    env = lc_sim.VecSelfPlayEnv(dex4, train_teams, n_envs=8, seed=42, curriculum_prob=1.0)
+    env.vine_fork(4)
+    raw = env.observe_bytes_ex(side=0, hidden=True, obs_version=3, opp_type=0)
+    tok = np.frombuffer(raw[0], dtype=np.float32).reshape(8, lc_sim.N_TOKENS_V3, lc_sim.TOKEN_DIM)
+    gf = np.frombuffer(raw[2], dtype=np.float32).reshape(8, lc_sim.GLOBAL_DIM)
+    # Within each group of 4, states must be identical
+    assert np.array_equal(tok[0], tok[1]) and np.array_equal(tok[0], tok[2]) and np.array_equal(tok[0], tok[3])
+    assert np.array_equal(tok[4], tok[5]) and np.array_equal(tok[4], tok[6]) and np.array_equal(tok[4], tok[7])
+    # Curriculum resets fast-forward into midgame (turn > 1)
+    assert np.any(gf[:, 1] > 0.02), f"Expected midgame curriculum turns > 2, got gf[:,1]={gf[:,1]}"

@@ -188,8 +188,9 @@ def _build_opp_mixture(
     neural_opp_prior: np.ndarray,
     their_acts: list[int],
     col_strat: np.ndarray,
+    human_opp_prior: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, dict[str, float]]]:
-    """Blend neural, heuristic, and greedy opponent priors using online-tracked weights."""
+    """Blend neural, human, heuristic, and greedy opponent priors using online-tracked weights."""
     n_act = lc_sim.N_ACTIONS
     h_prior = np.asarray(w0.heuristic_policy(opp_idx), dtype=np.float64)
     g_prior = np.zeros(n_act, dtype=np.float64)
@@ -205,12 +206,20 @@ def _build_opp_mixture(
     for j, a in enumerate(their_acts):
         c_full[a] = float(col_strat[j])
 
-    wts = tracker.opp_model_weights
+    wts = dict(tracker.opp_model_weights)
+    if human_opp_prior is not None and "human" not in wts:
+        scaled = {k: v * 0.60 for k, v in wts.items()}
+        scaled["human"] = 0.40
+        wts = scaled
+
     mix = (
         float(wts.get("neural", 0.5)) * neural_opp_prior
         + float(wts.get("heuristic", 0.35)) * h_prior
         + float(wts.get("greedy", 0.15)) * g_prior
     )
+    if human_opp_prior is not None:
+        mix = mix + float(wts.get("human", 0.40)) * human_opp_prior
+
     # Light blend with 1-ply equilibrium column strategy
     mix = 0.75 * mix + 0.25 * c_full
     s = float(mix.sum())
@@ -235,6 +244,8 @@ def _build_opp_mixture(
         "heuristic": {_key_for(a): float(h_prior[a]) for a in opp_legal},
         "greedy": {_key_for(a): float(g_prior[a]) for a in opp_legal},
     }
+    if human_opp_prior is not None:
+        preds_by_model["human"] = {_key_for(a): float(human_opp_prior[a]) for a in opp_legal}
     return mix, preds_by_model
 
 
@@ -247,8 +258,12 @@ def _neural_crn_playouts(
     depth: int,
     n_futures: int,
     seed: int,
+    opp_human_weight: float = 0.0,
+    opp_type: int = 0,
 ) -> dict[int, float]:
-    """Run batched CRN multi-turn play-outs using a NeuralEvaluator (one batch per ply)."""
+    """Run batched CRN multi-turn play-outs using a NeuralEvaluator (one batch per ply).
+    When `ev.human_opp_model` is loaded, blends its predictions on every play-out ply 2..D!
+    """
     rng = random.Random(seed)
     opp_idx = 1 - my_idx
     n_w = len(worlds)
@@ -258,15 +273,28 @@ def _neural_crn_playouts(
 
     batch = lc_sim.PlayoutBatch(worlds, my_idx, cand_acts, f_opp_act, f_world_idx, f_seeds)
     obs_v = int(getattr(ev, "obs_version", 1))
+    use_h_opp = bool(getattr(ev, "has_human_opp", False)) and opp_human_weight > 0.05
+    h_obs_v = int(getattr(ev, "human_obs_version", 3))
 
     for _ply in range(max(0, depth - 1)):
-        active_idx, raw_me = batch.encode_active_bytes(my_idx, hidden=True, obs_version=obs_v)
+        active_idx, raw_me = batch.encode_active_bytes(my_idx, hidden=True, obs_version=obs_v, opp_type=opp_type)
         n_act = len(active_idx)
         if n_act == 0:
             break
-        _, raw_op = batch.encode_active_bytes(opp_idx, hidden=True, obs_version=obs_v)
-        pi_me, _, _ = ev.evaluate_batch_bytes(raw_me, n_act)  # type: ignore[attr-defined]
-        pi_op, _, _ = ev.evaluate_batch_bytes(raw_op, n_act)  # type: ignore[attr-defined]
+        _, raw_op = batch.encode_active_bytes(opp_idx, hidden=True, obs_version=obs_v, opp_type=0)
+        raw_both = tuple(a + b for a, b in zip(raw_me, raw_op))
+        pi_both, _, _ = ev.evaluate_batch_bytes(raw_both, 2 * n_act)  # type: ignore[attr-defined]
+        pi_me = pi_both[:n_act]
+        pi_op = pi_both[n_act:]
+        if use_h_opp:
+            if h_obs_v == obs_v:
+                raw_h = raw_op
+            else:
+                _, raw_h = batch.encode_active_bytes(opp_idx, hidden=True, obs_version=h_obs_v, opp_type=0)
+            pi_h = ev.evaluate_human_opp_batch_bytes(raw_h, n_act)  # type: ignore[attr-defined]
+            if pi_h is not None:
+                w_h = min(max(opp_human_weight, 0.0), 0.90)
+                pi_op = (1.0 - w_h) * pi_op + w_h * pi_h
         a_me = pi_me.argmax(axis=-1).astype(np.uint8).tolist()
         a_op = pi_op.argmax(axis=-1).astype(np.uint8).tolist()
         a0, a1 = (a_me, a_op) if my_idx == 0 else (a_op, a_me)
@@ -276,7 +304,7 @@ def _neural_crn_playouts(
 
     base_vals, is_done = batch.values()
     vals = np.asarray(base_vals, dtype=np.float64)
-    active_idx, raw_leaf = batch.encode_active_bytes(my_idx, hidden=True, obs_version=obs_v)
+    active_idx, raw_leaf = batch.encode_active_bytes(my_idx, hidden=True, obs_version=obs_v, opp_type=opp_type)
     if active_idx:
         _, _, nn_vals = ev.evaluate_batch_bytes(raw_leaf, len(active_idx))  # type: ignore[attr-defined]
         for pos, slot_i in enumerate(active_idx):
@@ -336,7 +364,13 @@ def analyze_position(
         their_acts = [13]
 
     # Step 1: 1-ply parallel Rust matrix evaluation + Regret Matching (Nash & maximin safety)
-    our_prior, root_val, opp_prior = ev.evaluate_root(w0, my_idx, uncertainty=unc_vec)
+    opp_type = 2 if (obs_v >= 3 and getattr(ev, "has_human_opp", False) and tracker.opp_model_weights.get("human", 0.4) >= 0.30) else 0
+    our_prior, root_val, opp_prior = ev.evaluate_root(w0, my_idx, uncertainty=unc_vec, opp_type=opp_type)
+    human_opp_prior = (
+        ev.evaluate_human_opp_root(w0, opp_idx)  # type: ignore[attr-defined]
+        if getattr(ev, "has_human_opp", False)
+        else None
+    )
     opp_cap = 5 if use_fast_cpu else 8
     their_acts = sorted(their_acts, key=lambda a: float(opp_prior[a]), reverse=True)[:opp_cap]
 
@@ -363,6 +397,7 @@ def analyze_position(
             seed=seed,
             collect_obs=True,
             obs_version=obs_v,
+            opp_type=opp_type,
         )
         if raw5 is not None:
             n_leaf = len(our_acts) * len(their_acts) * len(leaf_worlds)
@@ -388,8 +423,11 @@ def analyze_position(
     row_strat, col_strat, game_val = regret_matching(mat, iters=200)
 
     # Online-weighted opponent mixture (also cached on tracker for next-turn Bayesian update)
-    opp_mix, preds_by_model = _build_opp_mixture(tracker, w0, opp_idx, opp_prior, their_acts, col_strat)
+    opp_mix, preds_by_model = _build_opp_mixture(
+        tracker, w0, opp_idx, opp_prior, their_acts, col_strat, human_opp_prior=human_opp_prior
+    )
     tracker.record_opp_predictions(preds_by_model)
+    opp_human_w = float(tracker.opp_model_weights.get("human", 0.0))
 
     # Step 2: Batched CRN Multi-Turn Play-outs + Sequential Halving + Policy Prior Bonus
     playout_scores: dict[int, float] = {}
@@ -417,7 +455,10 @@ def analyze_position(
 
         # Round 1 across all candidates
         if ev.mode == "neural":
-            r1 = _neural_crn_playouts(ev, worlds, my_idx, cands, opp_mix, eff_depth, f_r1, seed + 4001)
+            r1 = _neural_crn_playouts(
+                ev, worlds, my_idx, cands, opp_mix, eff_depth, f_r1, seed + 4001,
+                opp_human_weight=opp_human_w, opp_type=opp_type,
+            )
         else:
             vals1 = lc_sim.rollout_crn_heuristic(worlds, my_idx, cands, opp_mix.tolist(), eff_depth, f_r1, seed + 4001)
             r1 = {a: float(v) for a, v in zip(cands, vals1)}
@@ -428,7 +469,10 @@ def analyze_position(
         finalists = sorted(cands, key=lambda a: r1[a] + 0.02 * float(our_prior[a]), reverse=True)[:n_keep]
         if len(finalists) >= 2 and f_r2 > f_r1:
             if ev.mode == "neural":
-                r2 = _neural_crn_playouts(ev, worlds, my_idx, finalists, opp_mix, eff_depth, f_r2, seed + 8009)
+                r2 = _neural_crn_playouts(
+                    ev, worlds, my_idx, finalists, opp_mix, eff_depth, f_r2, seed + 8009,
+                    opp_human_weight=opp_human_w, opp_type=opp_type,
+                )
             else:
                 vals2 = lc_sim.rollout_crn_heuristic(worlds, my_idx, finalists, opp_mix.tolist(), eff_depth, f_r2, seed + 8009)
                 r2 = {a: float(v) for a, v in zip(finalists, vals2)}

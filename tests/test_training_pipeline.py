@@ -354,3 +354,103 @@ def test_v2_distill_from_v1_and_muon_sparring_smoke(tmp_path: Path):
     assert len(res["actions"]) >= 2
     assert res["actions"][0]["playout_win_pct"] is not None
 
+
+def test_v3_model_changclef_scale():
+    m_v3 = LCTransformerNet(**LCTransformerNet.v3_kwargs())
+    n_v3 = m_v3.num_parameters()
+    print(f"\n[arch] LCTransformerNet v3 params: {n_v3:,}")
+    assert 3_600_000 <= n_v3 <= 4_600_000, f"Unexpected v3 param count: {n_v3:,}"
+
+    m_h = LCTransformerNet(**LCTransformerNet.human_opp_kwargs())
+    n_h = m_h.num_parameters()
+    print(f"[arch] HumanOpp model params: {n_h:,}")
+    assert 500_000 <= n_h <= 1_500_000, f"Unexpected human_opp param count: {n_h:,}"
+
+
+def test_v3_full_pipeline_distill_vine_muon_human_opp_swa_and_resume(tmp_path: Path):
+    import torch
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from average_checkpoints import average_checkpoints
+    from train_human_model import train_human_model
+
+    v2_teacher = tmp_path / "gen4lc_v2_teacher.pt"
+    human_ckpt = tmp_path / "gen4lc_human_opp.pt"
+    v3_imit = tmp_path / "gen4lc_v3_imit.pt"
+    v3_ppo = tmp_path / "gen4lc_v3.pt"
+    v3_swa = tmp_path / "gen4lc_v3_swa.pt"
+    v3_merged = tmp_path / "gen4lc_v3_merged.pt"
+    v3_state = tmp_path / "gen4lc_v3.pt.train_state.pt"
+
+    # 1. Build compact v2 teacher & synthetic Human Tournament Opponent Model
+    train_imitation(fmt="gen4lc", n_envs=8, rollout_steps=4, epochs=1, compact=True, arch="v2", out_path=v2_teacher, device_str="cpu", use_amp=False, seed=31)
+    train_human_model(fmt="gen4lc", urls_json=tmp_path / "none.json", out_path=human_ckpt, epochs=2, batch_size=16, device_str="cpu", compact=True, synthetic_fallback=True, seed=32)
+    assert human_ckpt.exists()
+
+    # 2. Distill v2 -> v3
+    train_imitation(fmt="gen4lc", n_envs=8, rollout_steps=6, epochs=2, compact=True, arch="v3", teacher_ckpt=v2_teacher, out_path=v3_imit, device_str="cpu", use_amp=False, seed=33)
+    ne_imit = NeuralEvaluator("gen4lc", v3_imit, device="cpu", human_opp_ckpt=human_ckpt)
+    assert ne_imit.arch_version == 3 and ne_imit.obs_version == 3 and ne_imit.has_human_opp
+
+    # 3. Train v3 PPO with Vine K=4, Muon, cosine LR, kl_coef=0.0, curriculum, HumanOpp, search opp, and SWA
+    train_ppo(
+        fmt="gen4lc", n_envs=8, rollout_steps=6, updates=2, ppo_epochs=1, minibatch_size=16,
+        gae_lambda=0.80, kl_coef=0.0, lr_schedule="cosine", vine_k=4, curriculum_prob=0.25,
+        search_opp_prob=0.1, swa_start_frac=0.5, save_every=1, eval_every=1,
+        eval_games=4, eval_search_games=4, compact=True, arch="v3", optimizer_name="muon",
+        init_ckpt=v3_imit, sparring_ckpt=v2_teacher, human_opp_ckpt=human_ckpt,
+        out_path=v3_ppo, device_str="cpu", use_amp=False, seed=34,
+    )
+    assert v3_swa.exists()
+    st = torch.load(v3_state, map_location="cpu", weights_only=False)
+    assert "best_score" in st and st["swa_count"] >= 1
+    assert any("vs_human" in h for h in st["history"])
+    assert any("vs_v2" in h for h in st["history"])
+
+    # 4. Resume verifies best_score persistence & continues cleanly
+    train_ppo(
+        fmt="gen4lc", n_envs=8, rollout_steps=6, updates=3, ppo_epochs=1, minibatch_size=16,
+        resume=True, save_every=1, eval_every=1, eval_games=4, eval_search_games=4,
+        compact=True, arch="v3", optimizer_name="muon",
+        init_ckpt=v3_imit, sparring_ckpt=v2_teacher, human_opp_ckpt=human_ckpt,
+        out_path=v3_ppo, device_str="cpu", use_amp=False, seed=35,
+    )
+    st2 = torch.load(v3_state, map_location="cpu", weights_only=False)
+    assert st2["upd"] == 3 and st2["swa_count"] >= 2
+
+    # 5. DiLoCo weight averaging across final & SWA checkpoints
+    average_checkpoints([v3_ppo, v3_swa], v3_merged, weights=[0.5, 0.5])
+    assert v3_merged.exists()
+
+    # 6. Live search with v3 + HumanOpp model active on every play-out ply
+    ne = NeuralEvaluator("gen4lc", v3_merged, device="cpu", human_opp_ckpt=human_ckpt)
+    assert "NN v3 + CRN + HumanOpp" == ne.summary()
+    tr = BattleStateTracker("gen4lc", "p1")
+    tr.apply_request({
+        "active": [{"moves": [{"move": "Earthquake", "pp": 16}, {"move": "Aerial Ace", "pp": 32}]}],
+        "side": {
+            "id": "p1",
+            "pokemon": [{
+                "details": "Gligar, L5",
+                "condition": "23/23",
+                "active": True,
+                "stats": {"atk": 17, "def": 17, "spa": 9, "spd": 13, "spe": 19},
+                "moves": ["earthquake", "aerialace"],
+                "item": "oranberry",
+                "ability": "hypercutter",
+            }],
+        },
+    })
+    tr.sync_log([
+        "|gen|4",
+        "|tier|[Gen 4] LC",
+        "|start",
+        "|switch|p1a: Gligar|Gligar, L5|23/23",
+        "|switch|p2a: Machop|Machop, L5|100/100",
+        "|turn|1",
+    ])
+    res = analyze_position(tr, n_worlds=3, rollouts_per_world=1, evaluator=ne, deepen=True, playout_depth=4, playout_futures=4)
+    assert res["arch_version"] == 3
+    assert "human" in res["opp_model_weights"]
+    assert res["actions"][0]["playout_win_pct"] is not None
+
+

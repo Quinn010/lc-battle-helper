@@ -2,7 +2,7 @@ use crate::battle::{Battle, N_ACTIONS};
 use crate::dex::{Dex, HP};
 use crate::encode::{
     encode_obs_any, encode_observation, heuristic_policy, heuristic_value, GLOBAL_DIM,
-    N_IDS_PER_TOKEN, N_TOKENS, PAIR_LEN, TOKEN_DIM,
+    N_IDS_PER_TOKEN, N_IDS_PER_TOKEN_V3, N_TOKENS, N_TOKENS_V3, PAIR_LEN, PAIR_LEN_V3, TOKEN_DIM,
 };
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
@@ -22,11 +22,11 @@ pub struct StepBatch {
 }
 
 pub struct StepBatchEx {
-    pub tokens: Vec<f32>,         // [N, 18, 64]
-    pub token_ids: Vec<i32>,      // [N, 18, 6]
+    pub tokens: Vec<f32>,         // [N, n_tokens, 64]
+    pub token_ids: Vec<i32>,      // [N, n_tokens, n_ids]
     pub global_feats: Vec<f32>,   // [N, 48]
     pub action_masks: Vec<bool>,  // [N, 14]
-    pub pair_feats: Vec<f32>,     // [N, 144]
+    pub pair_feats: Vec<f32>,     // [N, pair_len]
 }
 
 pub struct VecSelfPlayEnv {
@@ -34,20 +34,108 @@ pub struct VecSelfPlayEnv {
     pub pool: Vec<[crate::battle::Pokemon; 6]>,
     pub rng_seeds: Vec<u64>,
     pub n_envs: usize,
+    pub curriculum_prob: f32,
+}
+
+#[inline]
+fn sample_heuristic_action(b: &Battle, side: usize, dex: &Dex, rng: &mut SmallRng) -> u8 {
+    let probs = heuristic_policy(b, side, dex);
+    let r: f32 = rng.gen();
+    let mut acc = 0.0;
+    for (a, &p) in probs.iter().enumerate() {
+        acc += p;
+        if r <= acc && p > 0.0 {
+            return a as u8;
+        }
+    }
+    b.legal_actions(side, dex).first().copied().unwrap_or(13)
+}
+
+#[inline]
+fn reset_battle_with_curriculum(
+    gen: u8,
+    pool: &[[crate::battle::Pokemon; 6]],
+    dex: Option<&Dex>,
+    curriculum_prob: f32,
+    rng: &mut SmallRng,
+) -> Battle {
+    let i0 = rng.gen_range(0..pool.len());
+    let i1 = rng.gen_range(0..pool.len());
+    let fresh = Battle::new(gen, pool[i0].clone(), pool[i1].clone());
+    if curriculum_prob <= 0.0 {
+        return fresh;
+    }
+    let Some(d) = dex else {
+        return fresh;
+    };
+    if rng.gen::<f32>() >= curriculum_prob {
+        return fresh;
+    }
+    let mut b = fresh.clone();
+    let n_ff = rng.gen_range(6..=20);
+    for _ in 0..n_ff {
+        if b.winner.is_some() {
+            return fresh;
+        }
+        let a0 = if b.need_switch[0] {
+            crate::search::best_replacement_pub(&b, 0, d)
+        } else {
+            sample_heuristic_action(&b, 0, d, rng)
+        };
+        let a1 = if b.need_switch[1] {
+            crate::search::best_replacement_pub(&b, 1, d)
+        } else {
+            sample_heuristic_action(&b, 1, d, rng)
+        };
+        let (done, _, _) = b.step(a0, a1, d, rng);
+        if done {
+            return fresh;
+        }
+    }
+    if b.winner.is_some() { fresh } else { b }
 }
 
 impl VecSelfPlayEnv {
-    pub fn new(gen: u8, pool: Vec<[crate::battle::Pokemon; 6]>, n_envs: usize, seed: u64) -> Self {
+    pub fn new(
+        gen: u8,
+        pool: Vec<[crate::battle::Pokemon; 6]>,
+        n_envs: usize,
+        seed: u64,
+        curriculum_prob: f32,
+        dex: Option<&Dex>,
+    ) -> Self {
         let mut rng = SmallRng::seed_from_u64(seed);
         let mut battles = Vec::with_capacity(n_envs);
         let mut rng_seeds = Vec::with_capacity(n_envs);
         for _ in 0..n_envs {
-            let i0 = rng.gen_range(0..pool.len());
-            let i1 = rng.gen_range(0..pool.len());
-            battles.push(Battle::new(gen, pool[i0].clone(), pool[i1].clone()));
+            battles.push(reset_battle_with_curriculum(gen, &pool, dex, curriculum_prob, &mut rng));
             rng_seeds.push(rng.gen());
         }
-        Self { battles, pool, rng_seeds, n_envs }
+        Self {
+            battles,
+            pool,
+            rng_seeds,
+            n_envs,
+            curriculum_prob,
+        }
+    }
+
+    /// ChangClef "Vine" copied-battle branching: clone every group's parent battle & RNG seed
+    /// across `k` consecutive env slots so multiple actions share the exact same board & CRN futures.
+    pub fn vine_fork(&mut self, k: usize) {
+        if k <= 1 || self.n_envs < k || self.n_envs % k != 0 {
+            return;
+        }
+        let n_groups = self.n_envs / k;
+        for g in 0..n_groups {
+            let base = g * k;
+            let parent = self.battles[base].clone();
+            let seed = self.rng_seeds[base];
+            for j in 1..k {
+                self.battles[base + j] = parent.clone();
+                self.rng_seeds[base + j] = seed;
+            }
+        }
     }
 
     pub fn observe_side(&self, side: usize, dex: &Dex, hidden: bool) -> StepBatch {
@@ -104,6 +192,7 @@ impl VecSelfPlayEnv {
     pub fn step_all(&mut self, acts0: &[u8], acts1: &[u8], dex: &Dex, auto_reset: bool) -> (Vec<f32>, Vec<f32>, Vec<bool>, Vec<i8>) {
         let pool = &self.pool;
         let gen = self.battles.first().map(|b| b.gen).unwrap_or(4);
+        let c_prob = self.curriculum_prob;
         let results: Vec<(f32, f32, bool, i8, u64)> = self
             .battles
             .par_iter_mut()
@@ -119,9 +208,7 @@ impl VecSelfPlayEnv {
                     _ => 0.0,
                 };
                 if done && auto_reset {
-                    let i0 = rng.gen_range(0..pool.len());
-                    let i1 = rng.gen_range(0..pool.len());
-                    *b = Battle::new(gen, pool[i0].clone(), pool[i1].clone());
+                    *b = reset_battle_with_curriculum(gen, pool, Some(dex), c_prob, &mut rng);
                 }
                 let next_seed = rng.gen();
                 *seed = next_seed;
@@ -156,6 +243,7 @@ impl VecSelfPlayEnv {
         let pool = &self.pool;
         let gen = self.battles.first().map(|b| b.gen).unwrap_or(4);
         let n = self.n_envs;
+        let c_prob = self.curriculum_prob;
 
         let results: Vec<(f32, f32, bool, crate::encode::EncodedObs, crate::encode::EncodedObs)> = self
             .battles
@@ -171,9 +259,7 @@ impl VecSelfPlayEnv {
                     _ => 0.0,
                 };
                 if done && auto_reset {
-                    let i0 = rng.gen_range(0..pool.len());
-                    let i1 = rng.gen_range(0..pool.len());
-                    *b = Battle::new(gen, pool[i0].clone(), pool[i1].clone());
+                    *b = reset_battle_with_curriculum(gen, pool, Some(dex), c_prob, &mut rng);
                 }
                 *seed = rng.gen();
                 let o0 = encode_observation(b, 0, dex, None, hidden);
@@ -237,30 +323,42 @@ impl VecSelfPlayEnv {
         (rewards, lucks, dones, finished, b0, b1)
     }
 
-    /// Observe `side` using `obs_version` (1 or 2) with optional pairwise features.
-    pub fn observe_side_ex(&self, side: usize, dex: &Dex, hidden: bool, obs_version: u8) -> StepBatchEx {
+    /// Observe `side` using `obs_version` (1, 2, or 3) with optional pairwise features and `opp_type`.
+    pub fn observe_side_ex(
+        &self,
+        side: usize,
+        dex: &Dex,
+        hidden: bool,
+        obs_version: u8,
+        opp_type: u8,
+    ) -> StepBatchEx {
         let obs_vec: Vec<_> = self
             .battles
             .par_iter()
-            .map(|b| encode_obs_any(b, side, dex, None, hidden, obs_version))
+            .map(|b| encode_obs_any(b, side, dex, None, hidden, obs_version, opp_type))
             .collect();
         let n = self.n_envs;
-        let mut tokens = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
-        let mut token_ids = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let nt = if obs_version >= 3 { N_TOKENS_V3 } else { N_TOKENS };
+        let ni = if obs_version >= 3 { N_IDS_PER_TOKEN_V3 } else { N_IDS_PER_TOKEN };
+        let pl = if obs_version >= 3 {
+            PAIR_LEN_V3
+        } else if obs_version == 2 {
+            PAIR_LEN
+        } else {
+            0
+        };
+        let mut tokens = Vec::with_capacity(n * nt * TOKEN_DIM);
+        let mut token_ids = Vec::with_capacity(n * nt * ni);
         let mut global_feats = Vec::with_capacity(n * GLOBAL_DIM);
         let mut action_masks = Vec::with_capacity(n * N_ACTIONS);
-        let mut pair_feats = if obs_version >= 2 {
-            Vec::with_capacity(n * PAIR_LEN)
-        } else {
-            Vec::new()
-        };
+        let mut pair_feats = if pl > 0 { Vec::with_capacity(n * pl) } else { Vec::new() };
         for o in obs_vec {
-            tokens.extend_from_slice(&o.tokens);
-            token_ids.extend_from_slice(&o.token_ids);
+            tokens.extend_from_slice(&o.tokens[..o.n_tokens * TOKEN_DIM]);
+            token_ids.extend_from_slice(&o.token_ids[..o.n_tokens * o.n_ids]);
             global_feats.extend_from_slice(&o.global_feats);
             action_masks.extend_from_slice(&o.action_mask);
-            if obs_version >= 2 {
-                pair_feats.extend_from_slice(&o.pair_feats);
+            if o.pair_len > 0 {
+                pair_feats.extend_from_slice(&o.pair_feats[..o.pair_len]);
             }
         }
         StepBatchEx {
@@ -272,7 +370,7 @@ impl VecSelfPlayEnv {
         }
     }
 
-    /// Fused step + dual-side encode supporting mixed `obs_v0`/`obs_v1` (e.g. v2 student vs v1 teacher)
+    /// Fused step + dual-side encode supporting mixed `obs_v0`/`obs_v1` (1, 2, or 3)
     /// plus exact terminal final HP fractions [N*12] and pre-step active slots [N*2] for `aux_fate`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub fn step_and_observe_both_ex(
@@ -284,10 +382,13 @@ impl VecSelfPlayEnv {
         hidden: bool,
         obs_v0: u8,
         obs_v1: u8,
+        opp_type0: u8,
+        opp_type1: u8,
     ) -> (Vec<f32>, Vec<f32>, Vec<bool>, usize, Vec<f32>, Vec<u8>, StepBatchEx, StepBatchEx) {
         let pool = &self.pool;
         let gen = self.battles.first().map(|b| b.gen).unwrap_or(4);
         let n = self.n_envs;
+        let c_prob = self.curriculum_prob;
 
         let results: Vec<(
             f32,
@@ -295,8 +396,8 @@ impl VecSelfPlayEnv {
             bool,
             [f32; 12],
             [u8; 2],
-            crate::encode::EncodedObsV2,
-            crate::encode::EncodedObsV2,
+            crate::encode::EncodedObsAny,
+            crate::encode::EncodedObsAny,
         )> = self
             .battles
             .par_iter_mut()
@@ -321,14 +422,12 @@ impl VecSelfPlayEnv {
                         }
                     }
                     if auto_reset {
-                        let i0 = rng.gen_range(0..pool.len());
-                        let i1 = rng.gen_range(0..pool.len());
-                        *b = Battle::new(gen, pool[i0].clone(), pool[i1].clone());
+                        *b = reset_battle_with_curriculum(gen, pool, Some(dex), c_prob, &mut rng);
                     }
                 }
                 *seed = rng.gen();
-                let o0 = encode_obs_any(b, 0, dex, None, hidden, obs_v0);
-                let o1 = encode_obs_any(b, 1, dex, None, hidden, obs_v1);
+                let o0 = encode_obs_any(b, 0, dex, None, hidden, obs_v0, opp_type0);
+                let o1 = encode_obs_any(b, 1, dex, None, hidden, obs_v1, opp_type1);
                 (reward_p0, luck_p0, done, fhp, pre_active, o0, o1)
             })
             .collect();
@@ -340,17 +439,24 @@ impl VecSelfPlayEnv {
         let mut pre_actives = Vec::with_capacity(n * 2);
         let mut finished = 0usize;
 
-        let mut tok0 = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
-        let mut id0 = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let nt0 = if obs_v0 >= 3 { N_TOKENS_V3 } else { N_TOKENS };
+        let ni0 = if obs_v0 >= 3 { N_IDS_PER_TOKEN_V3 } else { N_IDS_PER_TOKEN };
+        let pl0 = if obs_v0 >= 3 { PAIR_LEN_V3 } else if obs_v0 == 2 { PAIR_LEN } else { 0 };
+        let nt1 = if obs_v1 >= 3 { N_TOKENS_V3 } else { N_TOKENS };
+        let ni1 = if obs_v1 >= 3 { N_IDS_PER_TOKEN_V3 } else { N_IDS_PER_TOKEN };
+        let pl1 = if obs_v1 >= 3 { PAIR_LEN_V3 } else if obs_v1 == 2 { PAIR_LEN } else { 0 };
+
+        let mut tok0 = Vec::with_capacity(n * nt0 * TOKEN_DIM);
+        let mut id0 = Vec::with_capacity(n * nt0 * ni0);
         let mut gf0 = Vec::with_capacity(n * GLOBAL_DIM);
         let mut m0 = Vec::with_capacity(n * N_ACTIONS);
-        let mut p0 = if obs_v0 >= 2 { Vec::with_capacity(n * PAIR_LEN) } else { Vec::new() };
+        let mut p0 = if pl0 > 0 { Vec::with_capacity(n * pl0) } else { Vec::new() };
 
-        let mut tok1 = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
-        let mut id1 = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let mut tok1 = Vec::with_capacity(n * nt1 * TOKEN_DIM);
+        let mut id1 = Vec::with_capacity(n * nt1 * ni1);
         let mut gf1 = Vec::with_capacity(n * GLOBAL_DIM);
         let mut m1 = Vec::with_capacity(n * N_ACTIONS);
-        let mut p1 = if obs_v1 >= 2 { Vec::with_capacity(n * PAIR_LEN) } else { Vec::new() };
+        let mut p1 = if pl1 > 0 { Vec::with_capacity(n * pl1) } else { Vec::new() };
 
         for (r, l, d, fhp, pa, o0, o1) in results {
             rewards.push(r);
@@ -361,19 +467,19 @@ impl VecSelfPlayEnv {
             }
             final_hps.extend_from_slice(&fhp);
             pre_actives.extend_from_slice(&pa);
-            tok0.extend_from_slice(&o0.tokens);
-            id0.extend_from_slice(&o0.token_ids);
+            tok0.extend_from_slice(&o0.tokens[..o0.n_tokens * TOKEN_DIM]);
+            id0.extend_from_slice(&o0.token_ids[..o0.n_tokens * o0.n_ids]);
             gf0.extend_from_slice(&o0.global_feats);
             m0.extend_from_slice(&o0.action_mask);
-            if obs_v0 >= 2 {
-                p0.extend_from_slice(&o0.pair_feats);
+            if o0.pair_len > 0 {
+                p0.extend_from_slice(&o0.pair_feats[..o0.pair_len]);
             }
-            tok1.extend_from_slice(&o1.tokens);
-            id1.extend_from_slice(&o1.token_ids);
+            tok1.extend_from_slice(&o1.tokens[..o1.n_tokens * TOKEN_DIM]);
+            id1.extend_from_slice(&o1.token_ids[..o1.n_tokens * o1.n_ids]);
             gf1.extend_from_slice(&o1.global_feats);
             m1.extend_from_slice(&o1.action_mask);
-            if obs_v1 >= 2 {
-                p1.extend_from_slice(&o1.pair_feats);
+            if o1.pair_len > 0 {
+                p1.extend_from_slice(&o1.pair_feats[..o1.pair_len]);
             }
         }
 

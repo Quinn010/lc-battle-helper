@@ -26,11 +26,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import lc_sim
-from training.model import LCTransformerNet, hl_gauss_targets, load_checkpoint, save_checkpoint
+from training.model import LCTransformerNet, hl_gauss_targets, load_checkpoint, obs_shapes, save_checkpoint
 from training.teams import load_team_pool
 
 
 def build_model(dex: lc_sim.Dex, compact: bool = False, arch: str = "v1") -> LCTransformerNet:
+    if arch == "v3":
+        return LCTransformerNet(
+            **LCTransformerNet.v3_kwargs(
+                num_species=max(dex.num_species, 1200),
+                num_abilities=max(dex.num_abilities, 300),
+                num_items=max(dex.num_items, 600),
+                num_moves=max(dex.num_moves, 900),
+                compact=compact,
+            )
+        )
     if arch == "v2":
         return LCTransformerNet(
             **LCTransformerNet.v2_kwargs(
@@ -86,13 +96,14 @@ def bytes_ex_to_obs_arrays(
     obs_version: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     b_tok, b_id, b_gf, b_mask, b_pair = raw
-    t_arr = np.frombuffer(b_tok, dtype=np.float32).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.TOKEN_DIM).copy()
-    i_arr = np.frombuffer(b_id, dtype=np.int32).reshape(n_envs, lc_sim.N_TOKENS, lc_sim.N_IDS_PER_TOKEN).copy()
+    nt, ni, _pd, pl = obs_shapes(obs_version)
+    t_arr = np.frombuffer(b_tok, dtype=np.float32).reshape(n_envs, nt, lc_sim.TOKEN_DIM).copy()
+    i_arr = np.frombuffer(b_id, dtype=np.int32).reshape(n_envs, nt, ni).copy()
     g_arr = np.frombuffer(b_gf, dtype=np.float32).reshape(n_envs, lc_sim.GLOBAL_DIM).copy()
     m_arr = np.frombuffer(b_mask, dtype=np.bool_).reshape(n_envs, lc_sim.N_ACTIONS).copy()
     p_arr = None
-    if obs_version >= 2 and len(b_pair) > 0:
-        p_arr = np.frombuffer(b_pair, dtype=np.float32).reshape(n_envs, lc_sim.PAIR_LEN).copy()
+    if pl > 0 and len(b_pair) > 0:
+        p_arr = np.frombuffer(b_pair, dtype=np.float32).reshape(n_envs, pl).copy()
     return t_arr, i_arr, g_arr, m_arr, p_arr
 
 
@@ -239,7 +250,7 @@ def train_imitation(
                 opp_target_list.append(int(a1[ei]))
                 teacher_val_list.append(0.5)
                 val_list.append(0.5)
-            turn_list.append(float(g_arr[ei, 1]))
+            turn_list.append(0.0)
             fate_list.append(np.zeros(12, dtype=np.float32))
             fate_valid_list.append(0.0)
             pre_act_list.append((int(pacts[ei, 0]), int(pacts[ei, 1])))
@@ -248,8 +259,10 @@ def train_imitation(
                 r = float(rewards[ei])
                 outcome = 1.0 if r > 0.0 else (0.0 if r < 0.0 else 0.5)
                 term_hp = fhps[ei]
-                for idx in env_traj[ei]:
+                traj_len = len(env_traj[ei])
+                for pos_i, idx in enumerate(env_traj[ei]):
                     val_list[idx] = (0.5 * teacher_val_list[idx] + 0.5 * outcome) if teacher_model is not None else outcome
+                    turn_list[idx] = min(float(traj_len - pos_i) / 50.0, 2.0)
                     if s_obs_v >= 2:
                         pa0, pa1 = pre_act_list[idx]
                         o0 = SLOT_ORDER_NP[pa0]
@@ -308,9 +321,9 @@ def train_imitation(
                     loss_opp = F.cross_entropy(out["opp_policy_logits"], T_opp[idx])
                 v_tgt = hl_gauss_targets(T_val[idx], n_bins=model.n_bins)
                 loss_v = -(v_tgt * F.log_softmax(out["value_logits"], dim=-1)).sum(dim=-1).mean()
-                loss_turns = F.mse_loss(out["aux_turns"].squeeze(-1), T_turn[idx])
                 fv = T_fvalid[idx]
                 fv_sum = fv.sum()
+                loss_turns = (((out["aux_turns"].squeeze(-1) - T_turn[idx]) ** 2) * fv).sum() / fv_sum.clamp(min=1.0)
                 loss_fate = (
                     ((torch.sigmoid(out["aux_fate"]) - T_fate[idx]) ** 2).mean(dim=-1) * fv
                 ).sum() / fv_sum.clamp(min=1.0)
@@ -353,7 +366,7 @@ def main() -> int:
     ap.add_argument("--rollout-steps", type=int, default=32)
     ap.add_argument("--epochs", type=int, default=6)
     ap.add_argument("--lr", type=float, default=3e-4)
-    ap.add_argument("--arch", choices=["v1", "v2"], default="v1")
+    ap.add_argument("--arch", choices=["v1", "v2", "v3"], default="v1")
     ap.add_argument("--teacher-ckpt", default="")
     ap.add_argument("--device", default=None)
     ap.add_argument("--amp", action="store_true")

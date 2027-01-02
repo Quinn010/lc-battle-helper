@@ -765,11 +765,16 @@ impl Battle {
                     self.sides[att].active_mon_mut().status = 0;
                     luck_p0 += 0.08 * luck_sign;
                 } else {
+                    luck_p0 -= 0.02 * luck_sign;
                     continue;
                 }
-            } else if st == 2 && rng.gen_bool(0.25) {
-                luck_p0 -= 0.06 * luck_sign;
-                continue;
+            } else if st == 2 {
+                if rng.gen_bool(0.25) {
+                    luck_p0 -= 0.06 * luck_sign;
+                    continue;
+                } else {
+                    luck_p0 += 0.02 * luck_sign;
+                }
             }
 
             if self.sides[att].active_mon().confused_turns > 0 {
@@ -779,8 +784,10 @@ impl Battle {
                     let am = self.sides[att].active_mon().to_damage_mon(dex);
                     let typeless_dmg = (((2 * am.level as u32) / 5 + 2) * 40 * am.stats[ATK] as u32 / am.stats[DEF].max(1) as u32) / 50 + 2;
                     self.sides[att].active_mon_mut().apply_damage(typeless_dmg as u16, dex, false);
-                    luck_p0 -= 0.07 * luck_sign;
+                    luck_p0 -= (1.0 - self_hit_prob as f32) * 0.10 * luck_sign;
                     continue;
+                } else {
+                    luck_p0 += (self_hit_prob as f32) * 0.10 * luck_sign;
                 }
             }
 
@@ -874,13 +881,16 @@ impl Battle {
                 } else if mv.key == "blizzard" && self.weather == 4 {
                     acc = 100.0;
                 }
+                let p_hit = (acc / 100.0).clamp(0.0, 1.0) as f32;
                 if rng.gen_range(0.0..100.0) >= acc {
-                    luck_p0 -= (1.0 - acc / 100.0) as f32 * 0.25 * luck_sign;
+                    luck_p0 -= p_hit * 0.20 * luck_sign;
                     if mv.key == "highjumpkick" || mv.key == "jumpkick" {
                         let self_dmg = (self.sides[att].active_mon().stats[HP] / 2).max(1);
                         self.sides[att].active_mon_mut().apply_damage(self_dmg, dex, false);
                     }
                     continue;
+                } else {
+                    luck_p0 += (1.0 - p_hit) * 0.20 * luck_sign;
                 }
             }
 
@@ -931,8 +941,13 @@ impl Battle {
                     }
                 };
                 let is_crit = rng.gen_bool(crit_prob);
-                if is_crit && !mv.will_crit {
-                    luck_p0 += 0.12 * luck_sign;
+                if !mv.will_crit {
+                    let cp = crit_prob as f32;
+                    if is_crit {
+                        luck_p0 += (1.0 - cp) * 0.12 * luck_sign;
+                    } else {
+                        luck_p0 -= cp * 0.12 * luck_sign;
+                    }
                 }
                 let am = self.sides[att].active_mon().to_damage_mon(dex);
                 let dm = self.sides[def].active_mon().to_damage_mon(dex);
@@ -1008,27 +1023,36 @@ impl Battle {
                 if mv.sec_chance > 0 && !z_through_protect && !self.sides[def].active_mon().is_fainted() {
                     let att_ab = dex.ability_key(self.sides[att].active_mon().ability_id);
                     let chance = if att_ab == "serenegrace" { (mv.sec_chance as u16 * 2).min(100) as u8 } else { mv.sec_chance };
-                    if att_ab != "sheerforce" && rng.gen_range(0..100u8) < chance {
-                        if mv.sec_status != 0 && self.sides[def].active_mon().status == 0 {
-                            self.sides[def].active_mon_mut().status = mv.sec_status;
-                            self.sides[def].active_mon_mut().status_turns = 0;
-                            if chance <= 30 { luck_p0 += 0.05 * luck_sign; }
-                        }
-                        if mv.sec_volatile == 1 && !self.sides[def].active_mon().flinched {
-                            self.sides[def].active_mon_mut().flinched = true;
-                            if chance <= 30 { luck_p0 += 0.05 * luck_sign; }
-                        } else if mv.sec_volatile == 2 && self.sides[def].active_mon().confused_turns == 0 {
-                            self.sides[def].active_mon_mut().confused_turns = rng.gen_range(2..=5);
-                        }
-                        for bi in 0..5 {
-                            if mv.sec_boosts[bi] != 0 {
-                                let idx = bi + 1;
-                                self.sides[def].active_mon_mut().boosts[idx] = (self.sides[def].active_mon().boosts[idx] + mv.sec_boosts[bi]).clamp(-6, 6);
+                    if att_ab != "sheerforce" {
+                        let can_status = mv.sec_status != 0 && self.sides[def].active_mon().status == 0;
+                        let can_flinch = mv.sec_volatile == 1 && !self.sides[def].active_mon().flinched;
+                        let can_proc = chance < 100 && (can_status || can_flinch);
+                        let p_sec = (chance as f32) / 100.0;
+                        if rng.gen_range(0..100u8) < chance {
+                            if can_proc {
+                                luck_p0 += (1.0 - p_sec) * 0.08 * luck_sign;
                             }
-                            if mv.sec_self_boosts[bi] != 0 {
-                                let idx = bi + 1;
-                                self.sides[att].active_mon_mut().boosts[idx] = (self.sides[att].active_mon().boosts[idx] + mv.sec_self_boosts[bi]).clamp(-6, 6);
+                            if can_status {
+                                self.sides[def].active_mon_mut().status = mv.sec_status;
+                                self.sides[def].active_mon_mut().status_turns = 0;
                             }
+                            if can_flinch {
+                                self.sides[def].active_mon_mut().flinched = true;
+                            } else if mv.sec_volatile == 2 && self.sides[def].active_mon().confused_turns == 0 {
+                                self.sides[def].active_mon_mut().confused_turns = rng.gen_range(2..=5);
+                            }
+                            for bi in 0..5 {
+                                if mv.sec_boosts[bi] != 0 {
+                                    let idx = bi + 1;
+                                    self.sides[def].active_mon_mut().boosts[idx] = (self.sides[def].active_mon().boosts[idx] + mv.sec_boosts[bi]).clamp(-6, 6);
+                                }
+                                if mv.sec_self_boosts[bi] != 0 {
+                                    let idx = bi + 1;
+                                    self.sides[att].active_mon_mut().boosts[idx] = (self.sides[att].active_mon().boosts[idx] + mv.sec_self_boosts[bi]).clamp(-6, 6);
+                                }
+                            }
+                        } else if can_proc {
+                            luck_p0 -= p_sec * 0.08 * luck_sign;
                         }
                     }
                 }

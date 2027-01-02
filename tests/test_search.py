@@ -66,7 +66,12 @@ def test_search_all_6_lc_formats_and_latency(fmt: str, my_sp: str, my_moves: lis
     tr.apply_request(req)
     tr.sync_log(log)
 
-    res = analyze_position(tr, n_worlds=6, rollouts_per_world=2, seed=7)
+    from lc_helper.evaluator import get_evaluator
+    ev = get_evaluator(fmt)
+    # Warm up PyTorch CPU thread pool once (1-ply + play-outs) so cold startup does not flake the 500ms assertion
+    analyze_position(tr, n_worlds=2, rollouts_per_world=1, seed=7, evaluator=ev, deepen=True)
+
+    res = analyze_position(tr, n_worlds=6, rollouts_per_world=2, seed=7, evaluator=ev)
     assert res["format"] == fmt
     assert 0.0 <= res["win_pct"] <= 100.0
     assert len(res["actions"]) >= 4

@@ -215,6 +215,7 @@ def main() -> int:
     ap.add_argument("--mcts-iters", type=int, default=1500, help="Foul Play MCTS iteration cap per turn")
     ap.add_argument("--threads", type=int, default=2, help="poke-engine MCTS threads")
     ap.add_argument("--with-search", action="store_true", help="Enable our batched CRN play-out search on side 0")
+    ap.add_argument("--opp-type", type=int, default=-1, help="v3 opp_type flag (-1=auto: 3 for v3, 0 for v1/v2)")
     ap.add_argument("--depth", type=int, default=6)
     ap.add_argument("--futures", type=int, default=8)
     ap.add_argument("--max-turns", type=int, default=120)
@@ -242,8 +243,9 @@ def main() -> int:
 
     dev = args.device or ("cuda" if torch.cuda.is_available() else "cpu")
     ev = NeuralEvaluator(args.format, Path(args.ckpt), device=dev)
+    eff_opp_type = (3 if ev.obs_version >= 3 else 0) if args.opp_type < 0 else args.opp_type
     print(
-        f"[foul-play bench] model={args.ckpt} (arch_v{ev.model.arch_version}, obs_v{ev.obs_version}, device={dev}) "
+        f"[foul-play bench] model={args.ckpt} (arch_v{ev.model.arch_version}, obs_v{ev.obs_version}, opp_type={eff_opp_type}, device={dev}) "
         f"mode={'neural+CRN-search' if args.with_search else 'neural-only'} | "
         f"Foul Play MCTS: {args.mcts_ms}ms / {args.mcts_iters} iters / {args.threads} thr | games={args.games}",
         flush=True,
@@ -269,7 +271,7 @@ def main() -> int:
             if len(our_legal) <= 1:
                 a0 = int(our_legal[0]) if our_legal else 13
             elif args.with_search:
-                our_p, _, opp_p = ev.evaluate_root(b, 0)
+                our_p, _, opp_p = ev.evaluate_root(b, 0, opp_type=eff_opp_type)
                 cands = sorted(our_legal, key=lambda a: float(our_p[a]), reverse=True)[:4]
                 if len(cands) == 1:
                     a0 = cands[0]
@@ -277,10 +279,11 @@ def main() -> int:
                     scores = _neural_crn_playouts(
                         ev, [b], 0, cands, opp_p,
                         depth=args.depth, n_futures=args.futures, seed=args.seed + g * 1009 + turn,
+                        opp_type=eff_opp_type,
                     )
                     a0 = max(cands, key=lambda a: scores[a] + 0.02 * float(our_p[a]))
             else:
-                our_p, _, _ = ev.evaluate_root(b, 0)
+                our_p, _, _ = ev.evaluate_root(b, 0, opp_type=eff_opp_type)
                 a0 = int(max(our_legal, key=lambda a: float(our_p[a])))
 
             a1, used_fb = _foul_play_action(b, pe_mod, args.mcts_ms, args.mcts_iters, args.threads)

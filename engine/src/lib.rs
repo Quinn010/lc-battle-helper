@@ -9,8 +9,9 @@ use battle::{Battle, Pokemon, N_ACTIONS};
 use damage::{calc_damage_rolls, calc_stat, DamageField};
 use dex::{Dex, HP};
 use encode::{
-    encode_observation, encode_observation_v2, heuristic_policy, heuristic_value, GLOBAL_DIM,
-    N_IDS_PER_TOKEN, N_TOKENS, PAIR_DIM, PAIR_LEN, TOKEN_DIM,
+    encode_observation, encode_observation_v2, encode_observation_v3, heuristic_policy,
+    heuristic_value, GLOBAL_DIM, N_IDS_PER_TOKEN, N_IDS_PER_TOKEN_V3, N_TOKENS, N_TOKENS_V3,
+    PAIR_DIM, PAIR_DIM_V3, PAIR_LEN, PAIR_LEN_V3, TOKEN_DIM,
 };
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -403,6 +404,24 @@ impl PyBattle {
         )
     }
 
+    #[pyo3(signature = (side, hidden=true, spread_uncertainty=None, opp_type=0))]
+    fn encode_v3(
+        &self,
+        side: usize,
+        hidden: bool,
+        spread_uncertainty: Option<Vec<f32>>,
+        opp_type: u8,
+    ) -> (Vec<f32>, Vec<i32>, Vec<f32>, Vec<bool>, Vec<f32>) {
+        let obs = encode_observation_v3(&self.inner, side, &self.dex, spread_uncertainty.as_deref(), hidden, opp_type);
+        (
+            obs.tokens[..obs.n_tokens * TOKEN_DIM].to_vec(),
+            obs.token_ids[..obs.n_tokens * obs.n_ids].to_vec(),
+            obs.global_feats.to_vec(),
+            obs.action_mask.to_vec(),
+            obs.pair_feats[..obs.pair_len].to_vec(),
+        )
+    }
+
     fn active_bench_slots(&self, side: usize) -> Vec<(u8, usize, String)> {
         let mut out = Vec::new();
         for a in 4..9 {
@@ -530,7 +549,7 @@ fn batch_ex_to_pybytes(
 }
 
 #[pyfunction(name = "evaluate_matrix")]
-#[pyo3(signature = (worlds, side, our_acts, their_acts, rollouts_per_world=2, seed=42, collect_obs=false, obs_version=1))]
+#[pyo3(signature = (worlds, side, our_acts, their_acts, rollouts_per_world=2, seed=42, collect_obs=false, obs_version=1, opp_type=0))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn py_evaluate_matrix(
     worlds: Vec<PyBattle>,
@@ -541,21 +560,24 @@ fn py_evaluate_matrix(
     seed: u64,
     collect_obs: bool,
     obs_version: u8,
+    opp_type: u8,
 ) -> (Vec<f32>, Option<(Vec<f32>, Vec<i32>, Vec<f32>, Vec<bool>)>) {
     let dex = worlds[0].dex.clone();
     let raw_worlds: Vec<Battle> = worlds.into_iter().map(|w| w.inner).collect();
     let res = search::evaluate_matrix(
-        &raw_worlds, side, &our_acts, &their_acts, &dex, rollouts_per_world, seed, collect_obs, obs_version,
+        &raw_worlds, side, &our_acts, &their_acts, &dex, rollouts_per_world, seed, collect_obs, obs_version, opp_type,
     );
     if collect_obs {
         let n = res.leaf_obs.len();
-        let mut tok = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
-        let mut ids = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let nt = if obs_version >= 3 { N_TOKENS_V3 } else { N_TOKENS };
+        let ni = if obs_version >= 3 { N_IDS_PER_TOKEN_V3 } else { N_IDS_PER_TOKEN };
+        let mut tok = Vec::with_capacity(n * nt * TOKEN_DIM);
+        let mut ids = Vec::with_capacity(n * nt * ni);
         let mut gf = Vec::with_capacity(n * GLOBAL_DIM);
         let mut am = Vec::with_capacity(n * N_ACTIONS);
         for o in res.leaf_obs {
-            tok.extend_from_slice(&o.tokens);
-            ids.extend_from_slice(&o.token_ids);
+            tok.extend_from_slice(&o.tokens[..o.n_tokens * TOKEN_DIM]);
+            ids.extend_from_slice(&o.token_ids[..o.n_tokens * o.n_ids]);
             gf.extend_from_slice(&o.global_feats);
             am.extend_from_slice(&o.action_mask);
         }
@@ -566,7 +588,7 @@ fn py_evaluate_matrix(
 }
 
 #[pyfunction(name = "evaluate_matrix_ex")]
-#[pyo3(signature = (worlds, side, our_acts, their_acts, rollouts_per_world=2, seed=42, collect_obs=false, obs_version=2))]
+#[pyo3(signature = (worlds, side, our_acts, their_acts, rollouts_per_world=2, seed=42, collect_obs=false, obs_version=2, opp_type=0))]
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn py_evaluate_matrix_ex(
     py: Python<'_>,
@@ -578,6 +600,7 @@ fn py_evaluate_matrix_ex(
     seed: u64,
     collect_obs: bool,
     obs_version: u8,
+    opp_type: u8,
 ) -> (
     Vec<f32>,
     Option<(Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>)>,
@@ -586,23 +609,32 @@ fn py_evaluate_matrix_ex(
     let raw_worlds: Vec<Battle> = worlds.into_iter().map(|w| w.inner).collect();
     let res = py.allow_threads(|| {
         search::evaluate_matrix(
-            &raw_worlds, side, &our_acts, &their_acts, &dex, rollouts_per_world, seed, collect_obs, obs_version,
+            &raw_worlds, side, &our_acts, &their_acts, &dex, rollouts_per_world, seed, collect_obs, obs_version, opp_type,
         )
     });
     if collect_obs {
         let n = res.leaf_obs.len();
-        let mut tok = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
-        let mut ids = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let nt = if obs_version >= 3 { N_TOKENS_V3 } else { N_TOKENS };
+        let ni = if obs_version >= 3 { N_IDS_PER_TOKEN_V3 } else { N_IDS_PER_TOKEN };
+        let pl = if obs_version >= 3 {
+            PAIR_LEN_V3
+        } else if obs_version == 2 {
+            PAIR_LEN
+        } else {
+            0
+        };
+        let mut tok = Vec::with_capacity(n * nt * TOKEN_DIM);
+        let mut ids = Vec::with_capacity(n * nt * ni);
         let mut gf = Vec::with_capacity(n * GLOBAL_DIM);
         let mut am = Vec::with_capacity(n * N_ACTIONS);
-        let mut pf = if obs_version >= 2 { Vec::with_capacity(n * PAIR_LEN) } else { Vec::new() };
+        let mut pf = if pl > 0 { Vec::with_capacity(n * pl) } else { Vec::new() };
         for o in res.leaf_obs {
-            tok.extend_from_slice(&o.tokens);
-            ids.extend_from_slice(&o.token_ids);
+            tok.extend_from_slice(&o.tokens[..o.n_tokens * TOKEN_DIM]);
+            ids.extend_from_slice(&o.token_ids[..o.n_tokens * o.n_ids]);
             gf.extend_from_slice(&o.global_feats);
             am.extend_from_slice(&o.action_mask);
-            if obs_version >= 2 {
-                pf.extend_from_slice(&o.pair_feats);
+            if o.pair_len > 0 {
+                pf.extend_from_slice(&o.pair_feats[..o.pair_len]);
             }
         }
         let bx = StepBatchEx {
@@ -650,17 +682,27 @@ pub struct PyVecSelfPlayEnv {
 #[pymethods]
 impl PyVecSelfPlayEnv {
     #[new]
-    #[pyo3(signature = (dex, teams, n_envs=64, seed=42))]
-    fn new(dex: &PyDex, teams: &Bound<'_, PyList>, n_envs: usize, seed: u64) -> PyResult<Self> {
+    #[pyo3(signature = (dex, teams, n_envs=64, seed=42, curriculum_prob=0.0))]
+    fn new(
+        dex: &PyDex,
+        teams: &Bound<'_, PyList>,
+        n_envs: usize,
+        seed: u64,
+        curriculum_prob: f32,
+    ) -> PyResult<Self> {
         let mut pool = Vec::with_capacity(teams.len());
         for t in teams.iter() {
             let tl = t.downcast_into::<PyList>()?;
             pool.push(parse_team(&dex.inner, &tl)?);
         }
         Ok(Self {
-            inner: VecSelfPlayEnv::new(dex.inner.gen, pool, n_envs, seed),
+            inner: VecSelfPlayEnv::new(dex.inner.gen, pool, n_envs, seed, curriculum_prob, Some(&dex.inner)),
             dex: dex.inner.clone(),
         })
+    }
+
+    fn vine_fork(&mut self, py: Python<'_>, k: usize) {
+        py.allow_threads(|| self.inner.vine_fork(k));
     }
 
     #[pyo3(signature = (side=0, hidden=true))]
@@ -754,19 +796,20 @@ impl PyVecSelfPlayEnv {
         )
     }
 
-    #[pyo3(signature = (side=0, hidden=true, obs_version=1))]
+    #[pyo3(signature = (side=0, hidden=true, obs_version=1, opp_type=0))]
     fn observe_bytes_ex(
         &self,
         py: Python<'_>,
         side: usize,
         hidden: bool,
         obs_version: u8,
+        opp_type: u8,
     ) -> (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>) {
-        let b = py.allow_threads(|| self.inner.observe_side_ex(side, &self.dex, hidden, obs_version));
+        let b = py.allow_threads(|| self.inner.observe_side_ex(side, &self.dex, hidden, obs_version, opp_type));
         batch_ex_to_pybytes(py, &b)
     }
 
-    #[pyo3(signature = (hidden=true, obs_v0=1, obs_v1=1))]
+    #[pyo3(signature = (hidden=true, obs_v0=1, obs_v1=1, opp_type0=0, opp_type1=0))]
     #[allow(clippy::type_complexity)]
     fn observe_both_bytes_ex(
         &self,
@@ -774,19 +817,21 @@ impl PyVecSelfPlayEnv {
         hidden: bool,
         obs_v0: u8,
         obs_v1: u8,
+        opp_type0: u8,
+        opp_type1: u8,
     ) -> (
         (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
         (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
     ) {
         let (b0, b1) = py.allow_threads(|| {
-            let o0 = self.inner.observe_side_ex(0, &self.dex, hidden, obs_v0);
-            let o1 = self.inner.observe_side_ex(1, &self.dex, hidden, obs_v1);
+            let o0 = self.inner.observe_side_ex(0, &self.dex, hidden, obs_v0, opp_type0);
+            let o1 = self.inner.observe_side_ex(1, &self.dex, hidden, obs_v1, opp_type1);
             (o0, o1)
         });
         (batch_ex_to_pybytes(py, &b0), batch_ex_to_pybytes(py, &b1))
     }
 
-    #[pyo3(signature = (acts0, acts1, auto_reset=true, hidden=true, obs_v0=1, obs_v1=1))]
+    #[pyo3(signature = (acts0, acts1, auto_reset=true, hidden=true, obs_v0=1, obs_v1=1, opp_type0=0, opp_type1=0))]
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn step_and_observe_both_ex_bytes(
         &mut self,
@@ -797,6 +842,8 @@ impl PyVecSelfPlayEnv {
         hidden: bool,
         obs_v0: u8,
         obs_v1: u8,
+        opp_type0: u8,
+        opp_type1: u8,
     ) -> (
         Vec<f32>,
         Vec<f32>,
@@ -808,8 +855,9 @@ impl PyVecSelfPlayEnv {
         (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>),
     ) {
         let (rew, luck, done, fin, fhps, pact, b0, b1) = py.allow_threads(|| {
-            self.inner
-                .step_and_observe_both_ex(&acts0, &acts1, &self.dex, auto_reset, hidden, obs_v0, obs_v1)
+            self.inner.step_and_observe_both_ex(
+                &acts0, &acts1, &self.dex, auto_reset, hidden, obs_v0, obs_v1, opp_type0, opp_type1,
+            )
         });
         (
             rew,
@@ -882,7 +930,7 @@ impl PyPlayoutBatch {
         self.inner.active_indices()
     }
 
-    #[pyo3(signature = (side, hidden=true, obs_version=1))]
+    #[pyo3(signature = (side, hidden=true, obs_version=1, opp_type=0))]
     #[allow(clippy::type_complexity)]
     fn encode_active_bytes(
         &self,
@@ -890,8 +938,9 @@ impl PyPlayoutBatch {
         side: usize,
         hidden: bool,
         obs_version: u8,
+        opp_type: u8,
     ) -> (Vec<usize>, (Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>, Py<PyBytes>)) {
-        let (idx, bx) = py.allow_threads(|| self.inner.encode_active_ex(side, &self.dex, hidden, obs_version));
+        let (idx, bx) = py.allow_threads(|| self.inner.encode_active_ex(side, &self.dex, hidden, obs_version, opp_type));
         (idx, batch_ex_to_pybytes(py, &bx))
     }
 
@@ -926,5 +975,9 @@ fn lc_sim(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("N_ACTIONS", N_ACTIONS)?;
     m.add("PAIR_DIM", PAIR_DIM)?;
     m.add("PAIR_LEN", PAIR_LEN)?;
+    m.add("N_TOKENS_V3", N_TOKENS_V3)?;
+    m.add("N_IDS_PER_TOKEN_V3", N_IDS_PER_TOKEN_V3)?;
+    m.add("PAIR_DIM_V3", PAIR_DIM_V3)?;
+    m.add("PAIR_LEN_V3", PAIR_LEN_V3)?;
     Ok(())
 }

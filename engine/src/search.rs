@@ -1,8 +1,8 @@
 use crate::battle::{Battle, N_ACTIONS};
 use crate::dex::Dex;
 use crate::encode::{
-    encode_obs_any, heuristic_policy, heuristic_value, EncodedObsV2, GLOBAL_DIM,
-    N_IDS_PER_TOKEN, N_TOKENS, PAIR_LEN, TOKEN_DIM,
+    encode_obs_any, heuristic_policy, heuristic_value, EncodedObsAny, GLOBAL_DIM,
+    N_IDS_PER_TOKEN, N_IDS_PER_TOKEN_V3, N_TOKENS, N_TOKENS_V3, PAIR_LEN, PAIR_LEN_V3, TOKEN_DIM,
 };
 use crate::vec_env::StepBatchEx;
 use rand::rngs::SmallRng;
@@ -14,7 +14,7 @@ pub struct MatrixResult {
     /// Flattened [n_ours * n_theirs] mean heuristic value for `side`
     pub values: Vec<f32>,
     /// Flattened [n_ours * n_theirs * worlds] individual leaf states (if requested for neural eval)
-    pub leaf_obs: Vec<EncodedObsV2>,
+    pub leaf_obs: Vec<EncodedObsAny>,
     /// Shape metadata
     pub n_ours: usize,
     pub n_theirs: usize,
@@ -34,13 +34,14 @@ pub fn evaluate_matrix(
     seed: u64,
     collect_obs: bool,
     obs_version: u8,
+    opp_type: u8,
 ) -> MatrixResult {
     let n_o = our_acts.len();
     let n_t = their_acts.len();
     let n_w = worlds.len();
     let rpw = rollouts_per_world.max(1);
 
-    let cells: Vec<(f32, Vec<EncodedObsV2>)> = (0..(n_o * n_t))
+    let cells: Vec<(f32, Vec<EncodedObsAny>)> = (0..(n_o * n_t))
         .into_par_iter()
         .map(|idx| {
             let oi = idx / n_t;
@@ -65,7 +66,7 @@ pub fn evaluate_matrix(
                     sum_v += heuristic_value(&b, side, dex);
                     count += 1;
                     if collect_obs && r == 0 && wi < worlds.len() {
-                        obs_vec.push(encode_obs_any(&b, side, dex, None, true, obs_version));
+                        obs_vec.push(encode_obs_any(&b, side, dex, None, true, obs_version, opp_type));
                     }
                 }
             }
@@ -294,29 +295,35 @@ impl PlayoutBatch {
         dex: &Dex,
         hidden: bool,
         obs_version: u8,
+        opp_type: u8,
     ) -> (Vec<usize>, StepBatchEx) {
         let active = self.active_indices();
         let obs_vec: Vec<_> = active
             .par_iter()
-            .map(|&i| encode_obs_any(&self.battles[i], side, dex, None, hidden, obs_version))
+            .map(|&i| encode_obs_any(&self.battles[i], side, dex, None, hidden, obs_version, opp_type))
             .collect();
         let n = active.len();
-        let mut tokens = Vec::with_capacity(n * N_TOKENS * TOKEN_DIM);
-        let mut token_ids = Vec::with_capacity(n * N_TOKENS * N_IDS_PER_TOKEN);
+        let nt = if obs_version >= 3 { N_TOKENS_V3 } else { N_TOKENS };
+        let ni = if obs_version >= 3 { N_IDS_PER_TOKEN_V3 } else { N_IDS_PER_TOKEN };
+        let pl = if obs_version >= 3 {
+            PAIR_LEN_V3
+        } else if obs_version == 2 {
+            PAIR_LEN
+        } else {
+            0
+        };
+        let mut tokens = Vec::with_capacity(n * nt * TOKEN_DIM);
+        let mut token_ids = Vec::with_capacity(n * nt * ni);
         let mut global_feats = Vec::with_capacity(n * GLOBAL_DIM);
         let mut action_masks = Vec::with_capacity(n * N_ACTIONS);
-        let mut pair_feats = if obs_version >= 2 {
-            Vec::with_capacity(n * PAIR_LEN)
-        } else {
-            Vec::new()
-        };
+        let mut pair_feats = if pl > 0 { Vec::with_capacity(n * pl) } else { Vec::new() };
         for o in obs_vec {
-            tokens.extend_from_slice(&o.tokens);
-            token_ids.extend_from_slice(&o.token_ids);
+            tokens.extend_from_slice(&o.tokens[..o.n_tokens * TOKEN_DIM]);
+            token_ids.extend_from_slice(&o.token_ids[..o.n_tokens * o.n_ids]);
             global_feats.extend_from_slice(&o.global_feats);
             action_masks.extend_from_slice(&o.action_mask);
-            if obs_version >= 2 {
-                pair_feats.extend_from_slice(&o.pair_feats);
+            if o.pair_len > 0 {
+                pair_feats.extend_from_slice(&o.pair_feats[..o.pair_len]);
             }
         }
         (
