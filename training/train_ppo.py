@@ -531,7 +531,8 @@ def train_ppo(
 
     # Team pool with mutation diversity (Hog Clanker)
     augmented_pool = list(train_teams)
-    for t in train_teams[: min(len(train_teams), 40)]:
+    n_mut = min(len(train_teams) // 4, 250)
+    for t in train_teams[:n_mut]:
         augmented_pool.append(mutate_team(t, train_teams, rng))
 
     env = lc_sim.VecSelfPlayEnv(dex, augmented_pool, n_envs=n_envs, seed=seed)
